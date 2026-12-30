@@ -1,0 +1,82 @@
+export type SandboxStatus = 'idle' | 'provisioning' | 'scaffolding' | 'building' | 'starting' | 'running' | 'error';
+
+export type BuildStepId = 'provision' | 'scaffold' | 'write' | 'preview' | 'live';
+export type BuildStepState = 'pending' | 'active' | 'done' | 'error';
+
+export interface BuildStep {
+  id: BuildStepId;
+  label: string;
+  state: BuildStepState;
+}
+
+export type ToolName = 'write_file' | 'read_file' | 'run_command';
+
+export interface ToolCallEvent {
+  id: string;
+  name: ToolName;
+  status: 'running' | 'done' | 'error';
+  /** File path for write_file and read_file. */
+  path?: string;
+  /** Full new file contents, for write_file. */
+  content?: string;
+  /** Shell command, for run_command. */
+  command?: string;
+  /** Characters of input received so far, while the model is still writing the call. */
+  received?: number;
+  output?: string;
+}
+
+export type MessagePart = { type: 'text'; text: string } | { type: 'tool'; call: ToolCallEvent };
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  parts: MessagePart[];
+  error?: string;
+}
+
+export type SandboxMode = 'mock' | 'daytona';
+export type AgentProvider = 'anthropic' | 'openai' | 'demo';
+
+export interface SandboxSession {
+  id: string;
+  mode: SandboxMode;
+  provider: AgentProvider;
+  /** Model used for this game. Null for the demo agent. */
+  model: string | null;
+  /** Null until the preview server is up. */
+  previewUrl: string | null;
+}
+
+export interface SandboxFile {
+  path: string;
+  content: string;
+}
+
+export interface HistoryTurn {
+  role: 'user' | 'assistant';
+  text: string;
+}
+
+export interface ChatRequest {
+  sandboxId: string;
+  prompt: string;
+  /** Plain-text transcript, used only if the server no longer has the conversation. */
+  history: HistoryTurn[];
+}
+
+/** Everything POST /api/chat can stream, one JSON object per SSE `data:` line. */
+export type AgentStreamEvent =
+  | { type: 'step'; id: BuildStepId; state: BuildStepState }
+  | { type: 'assistant_delta'; text: string }
+  | { type: 'tool_call'; call: ToolCallEvent }
+  | { type: 'tool_progress'; id: string; received: number; path?: string }
+  | { type: 'tool_result'; id: string; ok: boolean; output: string }
+  | { type: 'files'; files: SandboxFile[] }
+  | { type: 'file'; file: SandboxFile }
+  | { type: 'preview'; url: string }
+  | { type: 'log'; text: string }
+  | { type: 'error'; message: string }
+  | { type: 'done' };
+
+export type EmitEvent = (event: AgentStreamEvent) => void;

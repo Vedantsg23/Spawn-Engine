@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0b0d10" />
+    <title>SpawnEngine Game</title>
+    <script>
+      // Report crashes to the SpawnEngine studio when the game runs in its preview.
+      (function () {
+        if (window.parent === window) return;
+        function report(message) {
+          window.parent.postMessage({ source: 'spawnengine', type: 'error', message: String(message) }, '*');
+        }
+        window.addEventListener('error', function (event) {
+          report(event.message + (event.lineno ? ' (line ' + event.lineno + ')' : ''));
+        });
+        window.addEventListener('unhandledrejection', function (event) {
+          report(event.reason && event.reason.message ? event.reason.message : event.reason);
+        });
+      })();
+    </script>
+  </head>
+  <body>
+    <canvas id="game" tabindex="0" aria-label="Game"></canvas>
+    <div id="hud"></div>
+    <script type="module" src="/src/game/main.ts"></script>
+  </body>
+</html>

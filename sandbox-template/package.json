@@ -1,0 +1,21 @@
+{
+  "name": "spawnengine-game",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "three": "~0.181.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/three": "~0.181.0",
+    "typescript": "~5.9.3",
+    "vite": "^6.4.1"
+  }
+}
