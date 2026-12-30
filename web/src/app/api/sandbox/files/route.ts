@@ -11,7 +11,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
   const sandboxId = request.nextUrl.searchParams.get('sandboxId');
   if (!sandboxId) return badRequest('sandboxId is required.');
   try {
-    requireGame(await requirePlayer(request), sandboxId);
+    await requireGame(await requirePlayer(request), sandboxId);
     return NextResponse.json({ files: await listSandboxFiles(sandboxId) });
   } catch (error) {
     return errorResponse(error);

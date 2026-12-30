@@ -1,6 +1,8 @@
 import 'server-only';
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
+import type { Clock } from './clock';
+import { loadConversation, saveConversation } from './conversations';
 import { runDemoAgent } from './demo-agent';
 import { affordableOutput, costInUsd, interruptedCostInUsd } from './prices';
 import { SYSTEM_PROMPT } from './prompt';
@@ -13,8 +15,11 @@ export interface AgentRun {
   prompt: string;
   /** True until the first game has been written. */
   isFirstBuild: boolean;
+  /** True when an earlier part of this build ran out of time and saved its place. */
+  isNextPart: boolean;
   history: HistoryTurn[];
   meter: Meter;
+  clock: Clock;
   emit: EmitEvent;
   signal: AbortSignal;
 }
@@ -27,6 +32,11 @@ export interface AgentConfig {
 const DEFAULT_MODELS = { anthropic: 'claude-opus-5-6', openai: 'gpt-6.3-astra' } as const;
 const MAX_TURNS = 24;
 const MAX_STREAM_RETRIES = 2;
+/** A response only starts while this much of the part is left, so that it has time to finish. */
+const SHARE_TO_START = 0.5;
+
+/** "paused" means that the next part has to carry on from the saved conversation. */
+export type AgentResult = 'finished' | 'paused';
 
 /** A problem worth showing to the person as written. */
 export class AgentError extends Error {
@@ -42,25 +52,25 @@ export function getAgentConfig(): AgentConfig {
   return { provider, model: process.env.AI_MODEL?.trim() || DEFAULT_MODELS[provider] };
 }
 
-export async function runAgent(run: AgentRun): Promise<void> {
+export async function runAgent(run: AgentRun): Promise<AgentResult> {
   const { provider, model } = getAgentConfig();
   if (provider === 'anthropic' && model) return runAnthropic(run, model);
   if (provider === 'openai' && model) return runOpenAI(run, model);
-  return runDemoAgent(run);
+  await runDemoAgent(run);
+  return 'finished';
 }
 
-/** Forgets the conversation of a deleted sandbox. */
-export function clearConversation(sandboxId: string): void {
-  anthropicHistory.delete(sandboxId);
-  openaiHistory.delete(sandboxId);
-}
+/** Saved after each run. A conversation with the other provider is ignored. */
+type SavedConversation =
+  | { provider: 'anthropic'; messages: Anthropic.Beta.BetaMessageParam[] }
+  | { provider: 'openai'; previousId?: string; input: OpenAI.Responses.ResponseInput; contextTokens: number };
 
-const shared = globalThis as typeof globalThis & {
-  __spawnAnthropicHistory?: Map<string, Anthropic.Beta.BetaMessageParam[]>;
-  __spawnOpenAIHistory?: Map<string, string>;
-};
-const anthropicHistory = (shared.__spawnAnthropicHistory ??= new Map());
-const openaiHistory = (shared.__spawnOpenAIHistory ??= new Map());
+async function loadSaved<P extends SavedConversation['provider']>(run: AgentRun, provider: P) {
+  const saved = (await loadConversation(run.sandboxId)) as SavedConversation | null;
+  if (saved?.provider === provider) return saved as Extract<SavedConversation, { provider: P }>;
+  if (run.isNextPart) throw new AgentError('The saved build could not be found. Send your message again.');
+  return null;
+}
 
 /** Used when the server restarted and lost the conversation, but the sandbox is still there. */
 function withRecap(run: AgentRun): string {
@@ -72,8 +82,8 @@ function withRecap(run: AgentRun): string {
 const MIN_OUTPUT = 2000;
 
 /** Caps one response at what is left of today's AI budget. Input is not counted, so a budget can run over slightly. */
-function maxOutput(meter: Meter, model: string, wanted: number): number {
-  const allowed = Math.min(wanted, affordableOutput(model, meter.remainingUsd()));
+async function maxOutput(meter: Meter, model: string, wanted: number): Promise<number> {
+  const allowed = Math.min(wanted, affordableOutput(model, await meter.remainingUsd()));
   if (allowed < MIN_OUTPUT) throw new AgentError(BUDGET_GONE);
   return allowed;
 }
@@ -98,6 +108,8 @@ class Exchange {
     return interruptedCostInUsd(model, { inputChars: this.inputChars, outputChars: this.outputChars, seconds });
   }
 }
+
+const TOO_SLOW = 'One step took too long to write. The game so far is saved. Ask for a smaller change.';
 
 function isAbort(error: unknown, signal: AbortSignal): boolean {
   return signal.aborted || error instanceof Anthropic.APIUserAbortError || error instanceof OpenAI.APIUserAbortError;
@@ -137,21 +149,26 @@ function usableContent(content: Anthropic.Beta.BetaContentBlock[]): Anthropic.Be
   return content.filter((block, index) => index >= boundary || block.type === 'text' || block.type === 'fallback');
 }
 
-async function runAnthropic(run: AgentRun, model: string): Promise<void> {
-  const { sandboxId, meter, emit, signal } = run;
+async function runAnthropic(run: AgentRun, model: string): Promise<AgentResult> {
+  const { sandboxId, meter, clock, emit } = run;
+  const signal = AbortSignal.any([run.signal, clock.timeUp]);
   const client = new Anthropic();
   const options = anthropicOptions(model);
-  const saved = anthropicHistory.get(sandboxId);
-  // Only whole turns are saved, so a stopped or failed run never leaves an unanswered tool call.
-  const messages: Anthropic.Beta.BetaMessageParam[] = [
-    ...(saved ?? []),
-    { role: 'user', content: saved ? run.prompt : withRecap(run) },
-  ];
+  const saved = (await loadSaved(run, 'anthropic'))?.messages;
+  const messages: Anthropic.Beta.BetaMessageParam[] = [...(saved ?? [])];
+  if (!run.isNextPart) messages.push({ role: 'user', content: saved ? run.prompt : withRecap(run) });
+  // Messages are only added in whole turns, so a stopped or failed run never leaves an unanswered tool call.
+  const save = (): Promise<void> => saveConversation(sandboxId, { provider: 'anthropic', messages } satisfies SavedConversation);
   let retries = 0;
 
   for (let turn = 0; turn < MAX_TURNS; turn += 1) {
+    const startedEarly = clock.hasShare(0.9);
+    if (!clock.hasShare(SHARE_TO_START)) {
+      await save();
+      return 'paused';
+    }
     let message: Anthropic.Beta.BetaMessage;
-    const maxTokens = maxOutput(meter, model, options.max_tokens);
+    const maxTokens = await maxOutput(meter, model, options.max_tokens);
     const exchange = new Exchange(SYSTEM_PROMPT.length + JSON.stringify(messages).length);
     try {
       message = await streamAnthropicTurn(
@@ -172,8 +189,14 @@ async function runAnthropic(run: AgentRun, model: string): Promise<void> {
       );
       retries = 0;
     } catch (error) {
-      if (exchange.started || isAbort(error, signal)) meter.charge(exchange.interruptedCost(model));
-      if (isAbort(error, signal)) return;
+      if (exchange.started || isAbort(error, signal)) await meter.charge(exchange.interruptedCost(model));
+      if (run.signal.aborted) return 'finished';
+      if (clock.timeUp.aborted) {
+        // A whole part was not enough, so another one would not be either.
+        if (startedEarly) throw new AgentError(TOO_SLOW);
+        await save();
+        return 'paused';
+      }
       // Not an API error: the connection dropped, or a tool call was not valid JSON. Ask again.
       if (error instanceof Anthropic.APIError || (retries += 1) > MAX_STREAM_RETRIES) throw describeAnthropicError(error, model);
       emit({ type: 'log', text: '[agent] response was interrupted, retrying' });
@@ -181,7 +204,7 @@ async function runAnthropic(run: AgentRun, model: string): Promise<void> {
     }
 
     const { usage } = message;
-    meter.charge(
+    await meter.charge(
       costInUsd(message.model, {
         input: usage.input_tokens,
         cacheWrite: usage.cache_creation_input_tokens ?? 0,
@@ -205,18 +228,18 @@ async function runAnthropic(run: AgentRun, model: string): Promise<void> {
     }
     if (message.stop_reason !== 'tool_use') {
       if (content.length > 0) messages.push({ role: 'assistant', content });
-      anthropicHistory.set(sandboxId, messages);
-      return;
+      await save();
+      return 'finished';
     }
 
     const results: Anthropic.Beta.BetaToolResultBlockParam[] = [];
     for (const call of calls) {
-      if (signal.aborted) return;
-      const { ok, output } = await executeTool(sandboxId, call.id, call.name, call.input, emit);
+      if (run.signal.aborted) return 'finished';
+      const { ok, output } = await executeTool(sandboxId, call.id, call.name, call.input, emit, clock.secondsLeft());
       results.push({ type: 'tool_result', tool_use_id: call.id, content: output, is_error: !ok });
     }
     messages.push({ role: 'assistant', content }, { role: 'user', content: results });
-    anthropicHistory.set(sandboxId, [...messages]);
+    await save();
   }
   throw new AgentError(`Stopped after ${MAX_TURNS} steps. The game so far is saved, so you can ask me to continue.`);
 }
@@ -274,16 +297,26 @@ const OPENAI_TOOLS: OpenAI.Responses.FunctionTool[] = TOOLS.map((tool) => ({
 
 const OPENAI_MAX_OUTPUT = 128_000;
 
-async function runOpenAI(run: AgentRun, model: string): Promise<void> {
-  const { sandboxId, meter, emit, signal } = run;
+async function runOpenAI(run: AgentRun, model: string): Promise<AgentResult> {
+  const { sandboxId, meter, clock, emit } = run;
+  const signal = AbortSignal.any([run.signal, clock.timeUp]);
   const client = new OpenAI();
-  let previousId: string | undefined = openaiHistory.get(sandboxId);
-  let contextTokens = 0;
-  let input: OpenAI.Responses.ResponseInput = [{ role: 'user', content: previousId ? run.prompt : withRecap(run) }];
+  const saved = await loadSaved(run, 'openai');
+  let previousId = saved?.previousId;
+  let contextTokens = saved?.contextTokens ?? 0;
+  let input: OpenAI.Responses.ResponseInput = saved?.input ?? [];
+  if (!run.isNextPart) input = [...input, { role: 'user', content: saved ? run.prompt : withRecap(run) }];
+  const save = (): Promise<void> =>
+    saveConversation(sandboxId, { provider: 'openai', previousId, input, contextTokens } satisfies SavedConversation);
 
   for (let turn = 0; turn < MAX_TURNS; turn += 1) {
+    const startedEarly = clock.hasShare(0.9);
+    if (!clock.hasShare(SHARE_TO_START)) {
+      await save();
+      return 'paused';
+    }
     let response: OpenAI.Responses.Response | null = null;
-    const maxTokens = maxOutput(meter, model, OPENAI_MAX_OUTPUT);
+    const maxTokens = await maxOutput(meter, model, OPENAI_MAX_OUTPUT);
     // Earlier turns are stored by OpenAI, so their size is taken from the last reported usage.
     const exchange = new Exchange(SYSTEM_PROMPT.length + JSON.stringify(input).length + contextTokens * 3);
     try {
@@ -321,8 +354,13 @@ async function runOpenAI(run: AgentRun, model: string): Promise<void> {
         }
       }
     } catch (error) {
-      if (exchange.started || isAbort(error, signal)) meter.charge(exchange.interruptedCost(model));
-      if (isAbort(error, signal)) return;
+      if (exchange.started || isAbort(error, signal)) await meter.charge(exchange.interruptedCost(model));
+      if (run.signal.aborted) return 'finished';
+      if (clock.timeUp.aborted) {
+        if (startedEarly) throw new AgentError(TOO_SLOW);
+        await save();
+        return 'paused';
+      }
       throw describeOpenAIError(error, model);
     }
 
@@ -331,11 +369,11 @@ async function runOpenAI(run: AgentRun, model: string): Promise<void> {
       const cacheRead = details?.cached_tokens ?? 0;
       const cacheWrite = details?.cache_write_tokens ?? 0;
       contextTokens = input_tokens + output_tokens;
-      meter.charge(
+      await meter.charge(
         costInUsd(response.model, { input: input_tokens - cacheRead - cacheWrite, cacheWrite, cacheRead, output: output_tokens }),
       );
     } else {
-      meter.charge(exchange.interruptedCost(model));
+      await meter.charge(exchange.interruptedCost(model));
     }
     if (!response) throw new AgentError('The connection to OpenAI closed early. Try again.');
     if (response.status === 'failed') throw new AgentError(`OpenAI error: ${response.error?.message ?? 'the response failed'}`);
@@ -344,17 +382,16 @@ async function runOpenAI(run: AgentRun, model: string): Promise<void> {
     emit({ type: 'log', text: `[agent] ${response.model}: ${response.usage?.output_tokens ?? 0} tokens written` });
 
     const calls = response.output.filter((item) => item.type === 'function_call');
-    if (calls.length === 0) {
-      openaiHistory.set(sandboxId, response.id);
-      return;
-    }
-    input = [];
+    const results: OpenAI.Responses.ResponseInput = [];
     for (const call of calls) {
-      if (signal.aborted) return;
-      const { output } = await executeTool(sandboxId, call.call_id, call.name, parseJson(call.arguments), emit);
-      input.push({ type: 'function_call_output', call_id: call.call_id, output });
+      if (run.signal.aborted) return 'finished';
+      const { output } = await executeTool(sandboxId, call.call_id, call.name, parseJson(call.arguments), emit, clock.secondsLeft());
+      results.push({ type: 'function_call_output', call_id: call.call_id, output });
     }
     previousId = response.id;
+    input = results;
+    await save();
+    if (calls.length === 0) return 'finished';
   }
   throw new AgentError(`Stopped after ${MAX_TURNS} steps. The game so far is saved, so you can ask me to continue.`);
 }

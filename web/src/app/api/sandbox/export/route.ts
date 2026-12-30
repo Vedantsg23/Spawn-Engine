@@ -27,7 +27,7 @@ export async function GET(request: NextRequest): Promise<Response | NextResponse
   const sandboxId = request.nextUrl.searchParams.get('sandboxId');
   if (!sandboxId) return badRequest('sandboxId is required.');
   try {
-    requireGame(await requirePlayer(request), sandboxId);
+    await requireGame(await requirePlayer(request), sandboxId);
     const files = await listSandboxFiles(sandboxId);
     if (files.length === 0) return badRequest('This sandbox has no files yet.');
     const zip = new JSZip();

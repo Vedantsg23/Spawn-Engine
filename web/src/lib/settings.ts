@@ -2,9 +2,15 @@ import 'server-only';
 
 /** Deployment settings, read when they are needed so that a build never bakes them in. */
 
-/** Public address of the studio. Render sets RENDER_EXTERNAL_URL by itself. */
+/** Public address of the studio. Vercel provides its own, without the https:// in front. */
 export function appUrl(): string {
-  return (process.env.APP_URL || process.env.RENDER_EXTERNAL_URL || 'http://localhost:3000').replace(/\/+$/, '');
+  const vercel = process.env.VERCEL_ENV === 'production' ? process.env.VERCEL_PROJECT_PRODUCTION_URL : process.env.VERCEL_URL;
+  return (process.env.APP_URL || (vercel ? `https://${vercel}` : 'http://localhost:3000')).replace(/\/+$/, '');
+}
+
+/** How long one part of a build may run. Has to stay below maxDuration in api/chat, which is 300 seconds. */
+export function getPartSeconds(): number {
+  return Math.min(285, Math.max(1, readLimit('BUILD_PART_SECONDS', 285)));
 }
 
 function readLimit(name: string, fallback: number): number {
@@ -36,7 +42,7 @@ export type AccessMode =
   /** Login is needed but not set up, so nothing that spends money runs. */
   | 'locked';
 
-const LOGIN_SETTINGS = ['GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET', 'BETTER_AUTH_SECRET'] as const;
+const LOGIN_SETTINGS = ['DATABASE_URL', 'GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET', 'BETTER_AUTH_SECRET'] as const;
 
 export function missingLoginSettings(): string[] {
   return LOGIN_SETTINGS.filter((name) => !process.env[name]);

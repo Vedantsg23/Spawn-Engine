@@ -12,7 +12,7 @@ const config: NextConfig = {
   outputFileTracingRoot: repoRoot,
   turbopack: { root: repoRoot },
   outputFileTracingIncludes: {
-    '/api/**': ['../sandbox-template/**/*', './demo-games/**/*', './node_modules/three/**/*'],
+    '/api/**': ['../sandbox-template/**/*', './demo-games/**/*', './node_modules/three/**/*', './node_modules/@esbuild/**/*'],
   },
   outputFileTracingExcludes: {
     '/api/**': ['../sandbox-template/node_modules/**/*', '../sandbox-template/dist/**/*'],

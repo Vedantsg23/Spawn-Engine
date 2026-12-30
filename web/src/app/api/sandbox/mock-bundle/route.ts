@@ -10,8 +10,8 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
   const sandboxId = request.nextUrl.searchParams.get('sandboxId');
   if (!sandboxId) return badRequest('sandboxId is required.');
   try {
-    requireGame(await requirePlayer(request), sandboxId);
-    const sandbox = getMockSandbox(sandboxId);
+    await requireGame(await requirePlayer(request), sandboxId);
+    const sandbox = await getMockSandbox(sandboxId);
     if (!sandbox) throw new SandboxNotFoundError(sandboxId);
     return NextResponse.json(await bundleMockSandbox(sandbox), { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {

@@ -58,12 +58,9 @@ export interface HistoryTurn {
   text: string;
 }
 
-export interface ChatRequest {
-  sandboxId: string;
-  prompt: string;
-  /** Plain-text transcript, used only if the server no longer has the conversation. */
-  history: HistoryTurn[];
-}
+export type ChatRequest =
+  /** The history is a plain-text transcript, used only if the server no longer has the conversation. */
+  { sandboxId: string; prompt: string; history: HistoryTurn[] } | { sandboxId: string; continue: true };
 
 export interface UsageSummary {
   buildsLeft: number;
@@ -90,6 +87,8 @@ export type AgentStreamEvent =
   | { type: 'file'; file: SandboxFile }
   | { type: 'preview'; url: string }
   | { type: 'log'; text: string }
+  /** This part of the build is over. Ask for the next one. */
+  | { type: 'continue' }
   | { type: 'error'; message: string }
   | { type: 'done' };
 

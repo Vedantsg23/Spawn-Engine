@@ -107,11 +107,11 @@ All of them are optional. They go in `web/.env.local`.
 | `OPENAI_API_KEY` | | Turns on the OpenAI agent |
 | `AI_PROVIDER` | Whichever key is set | `anthropic` or `openai`. Anthropic wins when both keys are set |
 | `AI_MODEL` | `claude-opus-5-6` or `gpt-6.3-astra` | Any tool-calling model of the chosen provider |
-| `APP_URL` | `http://localhost:3000` | Public address of the studio, used for sign-in and link previews. Render fills it in |
+| `APP_URL` | `http://localhost:3000` | Public address of the studio, used for sign-in and link previews. Vercel fills it in |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | | GitHub OAuth app for sign-in |
 | `BETTER_AUTH_SECRET` | | Random text of 32 characters or more that protects sessions |
 | `ALLOWED_GITHUB_USERS` | Nobody | GitHub usernames that may build, separated by commas. `*` lets everyone in |
-| `DATA_DIR` | `.data` | Folder for accounts and usage records |
+| `DATABASE_URL` | | Postgres address for accounts, usage and chat history. Needed only with login |
 | `DAILY_BUILDS_PER_USER` | `10` | Prompts one person can send per day |
 | `DAILY_NEW_GAMES_PER_USER` | `5` | New sandboxes one person can start per day |
 | `MAX_SAVED_GAMES_PER_USER` | `3` | Sandboxes kept per person. A new game deletes their oldest one |
@@ -158,37 +158,36 @@ The studio decides by itself how much protection it needs:
 | Keys, on a production server without login settings | Locked. Nothing that costs money runs |
 | Login settings | GitHub sign-in, your invite list and daily limits |
 
-### On Render
+### On Vercel
 
-[render.yaml](render.yaml) describes one server and a 1 GB disk, about $7.25 a month at Render's prices in December 2026. Free servers have no disk, so they would forget everyone's usage at each restart.
+1. Import this repository in [Vercel](https://vercel.com/new) with `web` as the root directory. Deployed like this, with no keys, it is an open demo in Mock Mode.
+2. In the project's **Storage** tab, create a **Neon** Postgres database and connect it to Production only. Vercel adds `DATABASE_URL` for you.
+3. Create a [GitHub OAuth app](https://github.com/settings/applications/new). The callback URL is `https://YOUR-ADDRESS/api/auth/callback/github`.
+4. In **Settings, Environment Variables**, add these for Production only: `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `BETTER_AUTH_SECRET`, `ALLOWED_GITHUB_USERS`, `ANTHROPIC_API_KEY`, `DAYTONA_API_KEY` and `USE_MOCK_SANDBOX=false`.
+5. Redeploy. The tables are created at the first visit.
+6. Set monthly spending limits at [Anthropic](https://platform.claude.com/settings/limits) and Daytona too. They still hold if something here goes wrong.
 
-1. In [Render](https://dashboard.render.com/blueprints), create a Blueprint from this repository. Fill in `DAYTONA_API_KEY`, `ANTHROPIC_API_KEY` and `ALLOWED_GITHUB_USERS`. Put `later` in the two GitHub fields for now. Nobody can sign in with that.
-2. Copy the address that Render gives the server, such as `https://spawnengine.onrender.com`.
-3. Create a [GitHub OAuth app](https://github.com/settings/applications/new) with that address as the homepage and `https://YOUR-ADDRESS/api/auth/callback/github` as the callback URL.
-4. Put its client ID and a new client secret in the server's environment settings on Render, then save and deploy.
-5. Set monthly spending limits at [Anthropic](https://platform.claude.com/settings/limits) and Daytona too. They still hold if something here goes wrong.
+With your own domain, set `APP_URL` to it and change the callback URL to match.
 
-To use OpenAI, add `OPENAI_API_KEY` in the environment settings. With your own domain, set `APP_URL` to it and change the callback URL to match.
+Vercel's free plan ends every request after 5 minutes, so a long build runs in up to 8 parts. The server saves its place in Postgres and the open browser tab asks for the next part. If the tab closes, the build stops and the files so far are kept.
 
 ### On another host
 
-The [Dockerfile](Dockerfile) runs anywhere that gives you one long-running server, a disk mounted at `/data`, HTTPS and responses that can stream for 15 minutes. Do not run two copies: running builds and Mock Mode games live in memory, and the usage records are one SQLite file. Serverless hosts such as Vercel do not fit for the same reason.
+`npm run build && npm start` in `web/` runs on any Node.js server, with the same settings and any Postgres database. Behind a proxy, responses must be able to stream for 5 minutes.
 
-### What survives a restart
+### What is stored where
 
-| | Kept |
+| | |
 | --- | --- |
-| Accounts, sessions, game owners and usage | Yes, in `DATA_DIR` |
-| Daytona sandboxes | Yes, at Daytona |
-| The agent's full memory of a chat | No. It gets a text recap from the open browser tab and reads the code again |
-| A build that is running | It gets up to 5 minutes to finish on Render, then it stops. Written files are kept |
-| Mock Mode games | No |
+| Accounts, game owners, usage and what the agent remembers | Postgres |
+| Real games | Daytona sandboxes |
+| Mock Mode games | The server's memory, and on Vercel its shared cache for up to a day. They can disappear sooner |
 
 ### How the limits count
 
 Each AI response is charged at the provider's list price. An answer is cut off when it reaches the budget, and a stopped one is charged at a high estimate. The size of the prompt is only known afterwards, so a day can end slightly over budget. Daytona time is not priced here. It is held down by the new game and saved game limits, and idle sandboxes stop after 30 minutes.
 
-`npm run build && npm test` checks sign-in, ownership and every limit against fake GitHub, Anthropic and OpenAI servers.
+`npm run build && npm test` checks sign-in, ownership and every limit against fake GitHub, Anthropic and OpenAI servers. It needs `TEST_DATABASE_URL`, a Postgres server where it may create and drop databases.
 
 ## Design
 

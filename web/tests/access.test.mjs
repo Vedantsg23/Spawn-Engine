@@ -1,36 +1,42 @@
 // Runs the built app and checks who can spend money. Use `npm run build && npm test`.
+// Needs a Postgres server where it can create databases, in TEST_DATABASE_URL.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
+import pg from 'pg';
 
 const web = path.join(import.meta.dirname, '..');
 const children = [];
-const folders = [];
+const databases = [];
 let nextPort = 4310;
 
-function tempFolder() {
-  const folder = mkdtempSync(path.join(tmpdir(), 'spawnengine-'));
-  folders.push(folder);
-  return folder;
+const adminUrl = process.env.TEST_DATABASE_URL;
+if (!adminUrl) throw new Error('Set TEST_DATABASE_URL to a Postgres server that these tests may create databases on.');
+const admin = new pg.Client({ connectionString: adminUrl });
+
+async function freshDatabase() {
+  const name = `spawnengine_test_${process.pid}_${databases.length}`;
+  await admin.query(`CREATE DATABASE ${name}`);
+  databases.push(name);
+  return Object.assign(new URL(adminUrl), { pathname: name }).href;
 }
 
 /** Starts the app with only the given settings, so a developer's own keys are never used. */
 async function startApp(settings) {
   const port = (nextPort += 1);
   const base = `http://localhost:${port}`;
-  const blank = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'DAYTONA_API_KEY', 'GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET', 'BETTER_AUTH_SECRET', 'AI_PROVIDER', 'AI_MODEL'];
-  const env = { ...process.env, ...Object.fromEntries(blank.map((name) => [name, ''])), APP_URL: base, DATA_DIR: tempFolder(), USE_MOCK_SANDBOX: 'true', ...settings };
+  const blank = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'DAYTONA_API_KEY', 'GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET', 'BETTER_AUTH_SECRET', 'DATABASE_URL', 'VERCEL', 'AI_PROVIDER', 'AI_MODEL'];
+  if (settings.GITHUB_CLIENT_ID) settings = { ...settings, DATABASE_URL: settings.DATABASE_URL ?? (await freshDatabase()) };
+  const env = { ...process.env, ...Object.fromEntries(blank.map((name) => [name, ''])), APP_URL: base, USE_MOCK_SANDBOX: 'true', ...settings };
   const child = spawn(process.execPath, ['--import', './tests/fake-github.mjs', 'node_modules/next/dist/bin/next', 'start', '-p', String(port)], { cwd: web, env });
   children.push(child);
   let log = '';
   child.stdout.on('data', (data) => (log += data));
   child.stderr.on('data', (data) => (log += data));
   for (let tries = 0; tries < 100; tries += 1) {
-    if (await fetch(`${base}/api/health`).then((response) => response.ok, () => false)) return base;
+    if (await fetch(`${base}/api/me`).then((response) => response.ok, () => false)) return base;
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
   throw new Error(`The app did not start:\n${log}`);
@@ -59,13 +65,21 @@ const fakeModels = createServer(async (request, response) => {
     return response.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'no' } }));
   }
   response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+  // LONG keeps asking for tools, one second at a time, until it has seen four results.
+  const usesTool = text.includes('LONG') && text.split('"tool_result"').length <= 4;
+  if (text.includes('LONG')) await new Promise((resolve) => setTimeout(resolve, 1000));
   const send = (event) => response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
   send({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1000, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } });
   send({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
   send({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'x'.repeat(prompt.includes('HANG') ? 600_000 : 10) } });
   if (prompt.includes('HANG')) return;
   send({ type: 'content_block_stop', index: 0 });
-  send({ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: prompt.includes('PRICEY') ? 100_000 : 100 } });
+  if (usesTool) {
+    send({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: `tool_${modelCalls}`, name: 'read_file', input: {} } });
+    send({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"path":"src/game/main.ts"}' } });
+    send({ type: 'content_block_stop', index: 1 });
+  }
+  send({ type: 'message_delta', delta: { stop_reason: usesTool ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { output_tokens: prompt.includes('PRICEY') ? 100_000 : 100 } });
   send({ type: 'message_stop' });
   response.end();
 });
@@ -75,9 +89,9 @@ const LOGIN = { GITHUB_CLIENT_ID: 'id', GITHUB_CLIENT_SECRET: 'secret', BETTER_A
 
 /** Goes through the whole GitHub sign-in and returns a client that keeps the cookies. */
 async function signIn(base, login) {
+  const cookies = new Map();
   // Sign-in is rate limited by address, so give each person their own.
   const address = `10.0.0.${(people += 1)}`;
-  const cookies = new Map();
   const call = async (url, options = {}) => {
     const response = await fetch(base + url, {
       redirect: 'manual',
@@ -109,14 +123,16 @@ async function signIn(base, login) {
 
 let ai;
 before(async () => {
+  await admin.connect();
   await new Promise((resolve) => fakeModels.listen(0, resolve));
   ai = { ANTHROPIC_API_KEY: 'test', ANTHROPIC_BASE_URL: `http://localhost:${fakeModels.address().port}` };
 });
-after(() => {
+after(async () => {
   for (const child of children) child.kill();
   fakeModels.closeAllConnections();
   fakeModels.close();
-  for (const folder of folders) rmSync(folder, { recursive: true, force: true });
+  for (const name of databases) await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);
+  await admin.end();
 });
 
 const ROUTES = [
@@ -243,4 +259,36 @@ test('OpenAI usage counts against the same budget', async () => {
   assert.equal((await ivy.me()).usage.buildsLeft, 9, '$2.84 is just under the budget');
   // One cent is left, which is too little to ask for another answer.
   assert.match((await ivy.build(game.id)).text, /AI budget is used up/);
+});
+
+test('a long build carries on in parts and counts once', async () => {
+  const base = await startApp({ ...ai, ...LOGIN, ALLOWED_GITHUB_USERS: '*', BUILD_PART_SECONDS: '3' });
+  const jan = await signIn(base, 'jan');
+  const { body: game } = await jan.newGame();
+  const next = async () => await (await jan.post('/api/chat', { sandboxId: game.id, continue: true })).text();
+
+  const before = modelCalls;
+  let { text } = await jan.build(game.id, 'LONG');
+  assert.match(text, /"type":"continue"/);
+  assert.equal((await jan.build(game.id)).status, 409, 'a paused build still holds its game');
+  let parts = 1;
+  for (; !text.includes('"type":"done"') && parts < 8; parts += 1) text = await next();
+  assert.ok(parts > 2, `${parts} parts`);
+  assert.match(text, /"type":"preview"/);
+  assert.equal(modelCalls - before, 5, 'no finished step is repeated');
+  assert.equal((await jan.me()).usage.buildsLeft, 9);
+  assert.match(await next(), /cannot be continued/);
+});
+
+test('limits hold across several servers', async () => {
+  const settings = { ...ai, ...LOGIN, ALLOWED_GITHUB_USERS: '*', DATABASE_URL: await freshDatabase(), DAILY_NEW_GAMES_PER_USER: '4', DAILY_BUILDS_PER_USER: '1' };
+  // Both also create the tables at the same moment.
+  const [first, second] = await Promise.all([startApp(settings), startApp(settings)]);
+  const kim = await signIn(first, 'kim');
+  const elsewhere = await signIn(second, 'kim');
+  const created = await Promise.all(Array.from({ length: 12 }, (_, index) => (index % 2 ? kim : elsewhere).newGame()));
+  const games = created.map((result, index) => ({ ...result, index })).filter((result) => result.status === 201);
+  assert.equal(games.length, 4);
+  const builds = await Promise.all(games.map(({ body, index }) => (index % 2 ? kim : elsewhere).build(body.id)));
+  assert.equal(builds.filter((build) => build.text.includes('"type":"done"')).length, 1);
 });

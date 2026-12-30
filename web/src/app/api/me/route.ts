@@ -21,5 +21,5 @@ async function describe(request: Request): Promise<Account> {
   const user = await getSignedInUser(request.headers);
   if (!user) return { mode, user: null };
   const { name, login, image, invited } = user;
-  return { mode, user: { name, login, image, invited, usage: summarizeUsage(user.id) } };
+  return { mode, user: { name, login, image, invited, usage: await summarizeUsage(user.id) } };
 }

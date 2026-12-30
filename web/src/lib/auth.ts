@@ -1,7 +1,7 @@
 import 'server-only';
 import { betterAuth } from 'better-auth';
 import { getMigrations } from 'better-auth/db/migration';
-import { database } from './database';
+import { pool, prepareDatabase, query } from './database';
 import { appUrl, getAccessMode, isInvited, missingLoginSettings } from './settings';
 
 /** Someone who may use the studio. */
@@ -25,16 +25,15 @@ export class AccessError extends Error {
 }
 
 /** Kept apart from the profile, which people can edit through Better Auth's own API. */
-function rememberLogin(githubId: string, login: string): void {
-  database()
-    .prepare('INSERT INTO github_logins (github_id, login) VALUES (?, ?) ON CONFLICT (github_id) DO UPDATE SET login = excluded.login')
-    .run(githubId, login);
+async function rememberLogin(githubId: string, login: string): Promise<void> {
+  await query('INSERT INTO github_logins VALUES ($1, $2) ON CONFLICT (github_id) DO UPDATE SET login = excluded.login', [githubId, login]);
 }
 
-function loginOf(userId: string): string {
-  const row = database()
-    .prepare(`SELECT login FROM github_logins JOIN account ON github_id = accountId WHERE providerId = 'github' AND userId = ?`)
-    .get(userId);
+async function loginOf(userId: string): Promise<string> {
+  const [row] = await query(
+    `SELECT login FROM github_logins JOIN account ON github_id = "accountId" WHERE "providerId" = 'github' AND "userId" = $1`,
+    [userId],
+  );
   return String(row?.login ?? '');
 }
 
@@ -43,15 +42,15 @@ function createAuth() {
     appName: 'SpawnEngine',
     baseURL: appUrl(),
     secret: process.env.BETTER_AUTH_SECRET,
-    database: database(),
+    database: pool(),
     telemetry: { enabled: false },
     socialProviders: {
       github: {
         clientId: process.env.GITHUB_CLIENT_ID ?? '',
         clientSecret: process.env.GITHUB_CLIENT_SECRET ?? '',
         // Runs on every sign-in, so a renamed GitHub account is checked under its current name.
-        mapProfileToUser: (profile) => {
-          rememberLogin(String(profile.id), profile.login);
+        mapProfileToUser: async (profile) => {
+          await rememberLogin(String(profile.id), profile.login);
           return {};
         },
       },
@@ -64,7 +63,7 @@ const shared = globalThis as typeof globalThis & { __spawnAuth?: Promise<ReturnT
 export function getAuth(): Promise<ReturnType<typeof createAuth>> {
   shared.__spawnAuth ??= (async () => {
     const auth = createAuth();
-    await (await getMigrations(auth.options)).runMigrations();
+    await prepareDatabase(async () => (await getMigrations(auth.options)).runMigrations());
     return auth;
   })().catch((error: unknown) => {
     shared.__spawnAuth = undefined;
@@ -85,7 +84,7 @@ export async function getSignedInUser(headers: Headers): Promise<SignedInUser | 
   const session = await (await getAuth()).api.getSession({ headers });
   if (!session) return null;
   const { id, name, image } = session.user;
-  const login = loginOf(id);
+  const login = await loginOf(id);
   return { id, name: name || login, image: image ?? null, login, invited: isInvited(login) };
 }
 

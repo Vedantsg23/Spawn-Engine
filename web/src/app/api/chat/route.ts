@@ -1,15 +1,19 @@
+import { after } from 'next/server';
 import { runAgent } from '@/lib/agent';
 import { listSandboxFiles, readSandboxLogs, scaffoldSandbox, startPreviewServer } from '@/lib/daytona';
 import { requirePlayer, type Player } from '@/lib/auth';
+import { Clock } from '@/lib/clock';
 import { badRequest, describeError, errorResponse, readJson } from '@/lib/http';
 import type { AgentStreamEvent, BuildStepId, HistoryTurn } from '@/lib/types';
-import { requireGame, startBuild, type Build, type Meter } from '@/lib/usage';
+import { continueBuild, requireGame, startBuild, type Build, type Meter, type Stage } from '@/lib/usage';
 
-export const maxDuration = 800;
+export const maxDuration = 300;
 
 const MAX_PROMPT = 8000;
 const HEARTBEAT_MS = 15_000;
 const LOG_POLL_MS = 2500;
+/** Starting the preview server can take 45 seconds. */
+const PREVIEW_SECONDS = 60;
 
 /** Builds or changes a game, streaming progress as Server-Sent Events. */
 export async function POST(request: Request): Promise<Response> {
@@ -19,16 +23,18 @@ export async function POST(request: Request): Promise<Response> {
   } catch (error) {
     return errorResponse(error);
   }
+  const clock = new Clock();
   const body = await readJson(request);
+  const isNextPart = body?.continue === true;
   const sandboxId = body?.sandboxId;
   const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
   if (typeof sandboxId !== 'string' || !sandboxId) return badRequest('sandboxId is required.');
-  if (!prompt || prompt.length > MAX_PROMPT) return badRequest(`Write a prompt of up to ${MAX_PROMPT} characters.`);
+  if (!isNextPart && (!prompt || prompt.length > MAX_PROMPT)) return badRequest(`Write a prompt of up to ${MAX_PROMPT} characters.`);
   let build: Build;
   try {
-    requireGame(player, sandboxId);
+    await requireGame(player, sandboxId);
     // Also keeps two tabs from overwriting each other's files.
-    build = startBuild(player, sandboxId);
+    build = await (isNextPart ? continueBuild(player, sandboxId) : startBuild(player, sandboxId));
   } catch (error) {
     return errorResponse(error);
   }
@@ -36,6 +42,10 @@ export async function POST(request: Request): Promise<Response> {
   const abort = new AbortController();
   request.signal.addEventListener('abort', () => abort.abort(), { once: true });
   const encoder = new TextEncoder();
+  // Keeps the server alive until the build is recorded, also when the browser has already left.
+  let recorded = (): void => undefined;
+  const recording = new Promise<void>((resolve) => (recorded = resolve));
+  after(() => recording);
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -52,16 +62,25 @@ export async function POST(request: Request): Promise<Response> {
       const emit = (event: AgentStreamEvent): void => send(`data: ${JSON.stringify(event)}\n\n`);
       const heartbeat = setInterval(() => send(': keep-alive\n\n'), HEARTBEAT_MS);
       let failed = false;
+      let paused = false;
       try {
-        await buildGame({ sandboxId, prompt, history: parseHistory(body?.history), meter: build.meter, emit, signal: abort.signal });
-        emit({ type: 'done' });
+        const next = await buildGame({
+          sandboxId, prompt, history: parseHistory(body?.history), stage: build.stage, meter: build.meter, clock, emit, signal: abort.signal,
+        });
+        paused = next !== null && !abort.signal.aborted;
+        if (next && paused) await build.pause(next);
+        emit({ type: paused ? 'continue' : 'done' });
       } catch (error) {
         failed = true;
         console.error(error);
         emit({ type: 'error', message: describeError(error) });
       } finally {
         clearInterval(heartbeat);
-        build.finish(failed);
+        clock.stop();
+        if (!paused || failed) {
+          await build.finish(failed).catch((error: unknown) => console.error('Could not record the end of a build', error));
+        }
+        recorded();
         if (open) controller.close();
         open = false;
       }
@@ -85,12 +104,16 @@ interface BuildOptions {
   sandboxId: string;
   prompt: string;
   history: HistoryTurn[];
+  /** Where to begin. Null for a new build. */
+  stage: Stage | null;
   meter: Meter;
+  clock: Clock;
   emit: (event: AgentStreamEvent) => void;
   signal: AbortSignal;
 }
 
-async function buildGame({ sandboxId, prompt, history, meter, emit, signal }: BuildOptions): Promise<void> {
+/** Runs one part of a build. Returns where the next part begins, or null when the build is over. */
+async function buildGame({ sandboxId, prompt, history, stage, meter, clock, emit, signal }: BuildOptions): Promise<Stage | null> {
   let current: BuildStepId = 'scaffold';
   const step = async <T>(id: BuildStepId, work: () => Promise<T>): Promise<T> => {
     current = id;
@@ -101,18 +124,30 @@ async function buildGame({ sandboxId, prompt, history, meter, emit, signal }: Bu
   };
 
   try {
-    const scaffold = await step('scaffold', () => scaffoldSandbox(sandboxId));
-    if (scaffold.output) emit({ type: 'log', text: scaffold.output });
-    if (scaffold.created) emit({ type: 'files', files: await listSandboxFiles(sandboxId) });
-    if (signal.aborted) return;
+    if (!stage) {
+      const scaffold = await step('scaffold', () => scaffoldSandbox(sandboxId));
+      if (scaffold.output) emit({ type: 'log', text: scaffold.output });
+      if (scaffold.created) emit({ type: 'files', files: await listSandboxFiles(sandboxId) });
+      if (signal.aborted) return null;
+    }
 
     const logs = followLogs(sandboxId, emit);
     try {
-      await step('write', () => runAgent({ sandboxId, prompt, isFirstBuild: history.length === 0, history, meter, emit, signal }));
+      if (stage !== 'preview') {
+        current = 'write';
+        emit({ type: 'step', id: 'write', state: 'active' });
+        const result = await runAgent({
+          sandboxId, prompt, isFirstBuild: history.length === 0, isNextPart: stage === 'agent', history, meter, clock, emit, signal,
+        });
+        if (result === 'paused') return 'agent';
+        emit({ type: 'step', id: 'write', state: 'done' });
+        if (!signal.aborted && clock.secondsLeft() < PREVIEW_SECONDS) return 'preview';
+      }
       // Runs even after Stop, so whatever was written so far can still be played.
       const url = await step('preview', () => startPreviewServer(sandboxId));
       emit({ type: 'preview', url });
       emit({ type: 'step', id: 'live', state: 'done' });
+      return null;
     } finally {
       await logs.stop();
     }
