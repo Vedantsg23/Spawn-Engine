@@ -164,8 +164,9 @@ The studio decides by itself how much protection it needs:
 2. In the project's **Storage** tab, create a **Neon** Postgres database and connect it to Production only. Vercel adds `DATABASE_URL` for you.
 3. Create a [GitHub OAuth app](https://github.com/settings/applications/new). The callback URL is `https://YOUR-ADDRESS/api/auth/callback/github`.
 4. In **Settings, Environment Variables**, add these for Production only: `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `BETTER_AUTH_SECRET`, `ALLOWED_GITHUB_USERS`, `ANTHROPIC_API_KEY`, `DAYTONA_API_KEY` and `USE_MOCK_SANDBOX=false`.
+   When you create the Daytona key, keep "Also allow this key on Daytona v0" on. The app uses that version of its API.
 5. Redeploy. The tables are created at the first visit.
-6. Set monthly spending limits at [Anthropic](https://platform.claude.com/settings/limits) and Daytona too. They still hold if something here goes wrong.
+6. Set monthly spending limits at [Anthropic](https://platform.claude.com/spending/spend-limits) and Daytona too. They still hold if something here goes wrong.
 
 With your own domain, set `APP_URL` to it and change the callback URL to match.
 
