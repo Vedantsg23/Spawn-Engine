@@ -17,6 +17,19 @@ const config: NextConfig = {
   outputFileTracingExcludes: {
     '/api/**': ['../sandbox-template/node_modules/**/*', '../sandbox-template/dist/**/*'],
   },
+  headers: () =>
+    Promise.resolve([
+      {
+        source: '/:path*',
+        headers: [
+          // The studio frames its own /preview-mock page. Nobody else may frame the studio.
+          { key: 'Content-Security-Policy', value: "frame-ancestors 'self'" },
+          { key: 'X-Content-Type-Options', value: 'nosniff' },
+          { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
+        ],
+      },
+    ]),
+  poweredByHeader: false,
   // Native binaries and Node-only code that should not be bundled.
   serverExternalPackages: ['esbuild', '@daytonaio/sdk'],
 };

@@ -1,3 +1,4 @@
+import { refreshAccount } from './account';
 import { useStudioStore } from './store';
 import type { AgentStreamEvent, ChatRequest, HistoryTurn, SandboxFile, SandboxSession } from './types';
 
@@ -143,6 +144,7 @@ export async function sendPrompt(prompt: string): Promise<void> {
       activeRun = null;
       setStreaming(false);
     }
+    void refreshAccount();
   }
 }
 

@@ -2,9 +2,11 @@ import 'server-only';
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
 import { runDemoAgent } from './demo-agent';
+import { affordableOutput, costInUsd, interruptedCostInUsd } from './prices';
 import { SYSTEM_PROMPT } from './prompt';
 import { describeToolCall, executeTool, TOOLS } from './tools';
 import type { AgentProvider, EmitEvent, HistoryTurn } from './types';
+import type { Meter } from './usage';
 
 export interface AgentRun {
   sandboxId: string;
@@ -12,6 +14,7 @@ export interface AgentRun {
   /** True until the first game has been written. */
   isFirstBuild: boolean;
   history: HistoryTurn[];
+  meter: Meter;
   emit: EmitEvent;
   signal: AbortSignal;
 }
@@ -66,6 +69,36 @@ function withRecap(run: AgentRun): string {
   return `Earlier in this project:\n${recap}\n\nThe current game is in src/game/main.ts. Read it before you change it.\n\nNew request: ${run.prompt}`;
 }
 
+const MIN_OUTPUT = 2000;
+
+/** Caps one response at what is left of today's AI budget. Input is not counted, so a budget can run over slightly. */
+function maxOutput(meter: Meter, model: string, wanted: number): number {
+  const allowed = Math.min(wanted, affordableOutput(model, meter.remainingUsd()));
+  if (allowed < MIN_OUTPUT) throw new AgentError(BUDGET_GONE);
+  return allowed;
+}
+
+const BUDGET_GONE = "Today's AI budget is used up. The game so far is saved, and the budget resets at midnight UTC.";
+
+/** What was exchanged so far, for charging a response that never finished. */
+class Exchange {
+  private readonly startedAt = Date.now();
+  private outputChars = 0;
+  /** True once the provider has begun to answer, which is when it starts to bill. */
+  started = false;
+
+  constructor(private readonly inputChars: number) {}
+
+  receive(text: string): void {
+    this.outputChars += text.length;
+  }
+
+  interruptedCost(model: string): number {
+    const seconds = (Date.now() - this.startedAt) / 1000;
+    return interruptedCostInUsd(model, { inputChars: this.inputChars, outputChars: this.outputChars, seconds });
+  }
+}
+
 function isAbort(error: unknown, signal: AbortSignal): boolean {
   return signal.aborted || error instanceof Anthropic.APIUserAbortError || error instanceof OpenAI.APIUserAbortError;
 }
@@ -105,7 +138,7 @@ function usableContent(content: Anthropic.Beta.BetaContentBlock[]): Anthropic.Be
 }
 
 async function runAnthropic(run: AgentRun, model: string): Promise<void> {
-  const { sandboxId, emit, signal } = run;
+  const { sandboxId, meter, emit, signal } = run;
   const client = new Anthropic();
   const options = anthropicOptions(model);
   const saved = anthropicHistory.get(sandboxId);
@@ -118,11 +151,14 @@ async function runAnthropic(run: AgentRun, model: string): Promise<void> {
 
   for (let turn = 0; turn < MAX_TURNS; turn += 1) {
     let message: Anthropic.Beta.BetaMessage;
+    const maxTokens = maxOutput(meter, model, options.max_tokens);
+    const exchange = new Exchange(SYSTEM_PROMPT.length + JSON.stringify(messages).length);
     try {
       message = await streamAnthropicTurn(
         client.beta.messages.stream(
           {
             ...options,
+            max_tokens: maxTokens,
             model,
             system: SYSTEM_PROMPT,
             tools: ANTHROPIC_TOOLS,
@@ -132,9 +168,11 @@ async function runAnthropic(run: AgentRun, model: string): Promise<void> {
           { signal },
         ),
         emit,
+        exchange,
       );
       retries = 0;
     } catch (error) {
+      if (exchange.started || isAbort(error, signal)) meter.charge(exchange.interruptedCost(model));
       if (isAbort(error, signal)) return;
       // Not an API error: the connection dropped, or a tool call was not valid JSON. Ask again.
       if (error instanceof Anthropic.APIError || (retries += 1) > MAX_STREAM_RETRIES) throw describeAnthropicError(error, model);
@@ -142,6 +180,15 @@ async function runAnthropic(run: AgentRun, model: string): Promise<void> {
       continue;
     }
 
+    const { usage } = message;
+    meter.charge(
+      costInUsd(message.model, {
+        input: usage.input_tokens,
+        cacheWrite: usage.cache_creation_input_tokens ?? 0,
+        cacheRead: usage.cache_read_input_tokens ?? 0,
+        output: usage.output_tokens,
+      }),
+    );
     const content = usableContent(message.content);
     const calls = content.filter((block) => block.type === 'tool_use');
     emit({
@@ -153,6 +200,7 @@ async function runAnthropic(run: AgentRun, model: string): Promise<void> {
       throw new AgentError('The model declined this request. Try describing the game in a different way.');
     }
     if (message.stop_reason === 'max_tokens') {
+      if (maxTokens < options.max_tokens) throw new AgentError(BUDGET_GONE);
       throw new AgentError('The response hit the length limit before it finished. Ask for a smaller change.');
     }
     if (message.stop_reason !== 'tool_use') {
@@ -176,10 +224,12 @@ async function runAnthropic(run: AgentRun, model: string): Promise<void> {
 async function streamAnthropicTurn(
   stream: ReturnType<Anthropic['beta']['messages']['stream']>,
   emit: EmitEvent,
+  exchange: Exchange,
 ): Promise<Anthropic.Beta.BetaMessage> {
   let progress: ToolProgress | null = null;
   let wroteText = false;
   for await (const event of stream) {
+    exchange.started = true;
     if (event.type === 'content_block_start') {
       if (wroteText) emit({ type: 'assistant_delta', text: '\n\n' });
       wroteText = false;
@@ -194,7 +244,9 @@ async function streamAnthropicTurn(
         wroteText = true;
         emit({ type: 'assistant_delta', text });
       }
-      if (event.delta.type === 'input_json_delta') progress?.add(event.delta.partial_json);
+      const json = event.delta.type === 'input_json_delta' ? event.delta.partial_json : '';
+      if (json) progress?.add(json);
+      exchange.receive(text + json);
     }
   }
   if (wroteText) emit({ type: 'assistant_delta', text: '\n\n' });
@@ -220,23 +272,31 @@ const OPENAI_TOOLS: OpenAI.Responses.FunctionTool[] = TOOLS.map((tool) => ({
   strict: true,
 }));
 
+const OPENAI_MAX_OUTPUT = 128_000;
+
 async function runOpenAI(run: AgentRun, model: string): Promise<void> {
-  const { sandboxId, emit, signal } = run;
+  const { sandboxId, meter, emit, signal } = run;
   const client = new OpenAI();
   let previousId: string | undefined = openaiHistory.get(sandboxId);
+  let contextTokens = 0;
   let input: OpenAI.Responses.ResponseInput = [{ role: 'user', content: previousId ? run.prompt : withRecap(run) }];
 
   for (let turn = 0; turn < MAX_TURNS; turn += 1) {
     let response: OpenAI.Responses.Response | null = null;
+    const maxTokens = maxOutput(meter, model, OPENAI_MAX_OUTPUT);
+    // Earlier turns are stored by OpenAI, so their size is taken from the last reported usage.
+    const exchange = new Exchange(SYSTEM_PROMPT.length + JSON.stringify(input).length + contextTokens * 3);
     try {
       const stream = await client.responses.create(
-        { model, instructions: SYSTEM_PROMPT, tools: OPENAI_TOOLS, input, previous_response_id: previousId, stream: true },
+        { model, instructions: SYSTEM_PROMPT, tools: OPENAI_TOOLS, input, previous_response_id: previousId, ...(maxTokens < OPENAI_MAX_OUTPUT && { max_output_tokens: maxTokens }), stream: true },
         { signal },
       );
       const progress = new Map<string, ToolProgress>();
       for await (const event of stream) {
+        exchange.started = true;
         switch (event.type) {
           case 'response.output_text.delta':
+            exchange.receive(event.delta);
             emit({ type: 'assistant_delta', text: event.delta });
             break;
           case 'response.output_text.done':
@@ -248,6 +308,7 @@ async function runOpenAI(run: AgentRun, model: string): Promise<void> {
             }
             break;
           case 'response.function_call_arguments.delta':
+            exchange.receive(event.delta);
             progress.get(event.item_id)?.add(event.delta);
             break;
           case 'response.completed':
@@ -260,12 +321,25 @@ async function runOpenAI(run: AgentRun, model: string): Promise<void> {
         }
       }
     } catch (error) {
+      if (exchange.started || isAbort(error, signal)) meter.charge(exchange.interruptedCost(model));
       if (isAbort(error, signal)) return;
       throw describeOpenAIError(error, model);
     }
 
+    if (response?.usage) {
+      const { input_tokens, input_tokens_details: details, output_tokens } = response.usage;
+      const cacheRead = details?.cached_tokens ?? 0;
+      const cacheWrite = details?.cache_write_tokens ?? 0;
+      contextTokens = input_tokens + output_tokens;
+      meter.charge(
+        costInUsd(response.model, { input: input_tokens - cacheRead - cacheWrite, cacheWrite, cacheRead, output: output_tokens }),
+      );
+    } else {
+      meter.charge(exchange.interruptedCost(model));
+    }
     if (!response) throw new AgentError('The connection to OpenAI closed early. Try again.');
     if (response.status === 'failed') throw new AgentError(`OpenAI error: ${response.error?.message ?? 'the response failed'}`);
+    if (response.status === 'incomplete' && maxTokens < OPENAI_MAX_OUTPUT) throw new AgentError(BUDGET_GONE);
     if (response.status === 'incomplete') throw new AgentError('The response stopped before it finished. Ask for a smaller change.');
     emit({ type: 'log', text: `[agent] ${response.model}: ${response.usage?.output_tokens ?? 0} tokens written` });
 

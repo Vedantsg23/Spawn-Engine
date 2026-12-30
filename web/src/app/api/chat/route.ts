@@ -1,8 +1,9 @@
-import type { NextResponse } from 'next/server';
 import { runAgent } from '@/lib/agent';
 import { listSandboxFiles, readSandboxLogs, scaffoldSandbox, startPreviewServer } from '@/lib/daytona';
-import { badRequest, describeError, readJson } from '@/lib/http';
+import { requirePlayer, type Player } from '@/lib/auth';
+import { badRequest, describeError, errorResponse, readJson } from '@/lib/http';
 import type { AgentStreamEvent, BuildStepId, HistoryTurn } from '@/lib/types';
+import { requireGame, startBuild, type Build, type Meter } from '@/lib/usage';
 
 export const maxDuration = 800;
 
@@ -10,20 +11,27 @@ const MAX_PROMPT = 8000;
 const HEARTBEAT_MS = 15_000;
 const LOG_POLL_MS = 2500;
 
-// One agent per sandbox at a time, so two tabs cannot overwrite each other's files.
-const busy = new Set<string>();
-
 /** Builds or changes a game, streaming progress as Server-Sent Events. */
-export async function POST(request: Request): Promise<Response | NextResponse> {
+export async function POST(request: Request): Promise<Response> {
+  let player: Player;
+  try {
+    player = await requirePlayer(request);
+  } catch (error) {
+    return errorResponse(error);
+  }
   const body = await readJson(request);
   const sandboxId = body?.sandboxId;
   const prompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
   if (typeof sandboxId !== 'string' || !sandboxId) return badRequest('sandboxId is required.');
   if (!prompt || prompt.length > MAX_PROMPT) return badRequest(`Write a prompt of up to ${MAX_PROMPT} characters.`);
-  if (busy.has(sandboxId)) {
-    return Response.json({ error: 'This game is already being built. Wait for it to finish.' }, { status: 409 });
+  let build: Build;
+  try {
+    requireGame(player, sandboxId);
+    // Also keeps two tabs from overwriting each other's files.
+    build = startBuild(player, sandboxId);
+  } catch (error) {
+    return errorResponse(error);
   }
-  busy.add(sandboxId);
 
   const abort = new AbortController();
   request.signal.addEventListener('abort', () => abort.abort(), { once: true });
@@ -43,15 +51,17 @@ export async function POST(request: Request): Promise<Response | NextResponse> {
       };
       const emit = (event: AgentStreamEvent): void => send(`data: ${JSON.stringify(event)}\n\n`);
       const heartbeat = setInterval(() => send(': keep-alive\n\n'), HEARTBEAT_MS);
+      let failed = false;
       try {
-        await buildGame({ sandboxId, prompt, history: parseHistory(body?.history), emit, signal: abort.signal });
+        await buildGame({ sandboxId, prompt, history: parseHistory(body?.history), meter: build.meter, emit, signal: abort.signal });
         emit({ type: 'done' });
       } catch (error) {
+        failed = true;
         console.error(error);
         emit({ type: 'error', message: describeError(error) });
       } finally {
         clearInterval(heartbeat);
-        busy.delete(sandboxId);
+        build.finish(failed);
         if (open) controller.close();
         open = false;
       }
@@ -75,11 +85,12 @@ interface BuildOptions {
   sandboxId: string;
   prompt: string;
   history: HistoryTurn[];
+  meter: Meter;
   emit: (event: AgentStreamEvent) => void;
   signal: AbortSignal;
 }
 
-async function buildGame({ sandboxId, prompt, history, emit, signal }: BuildOptions): Promise<void> {
+async function buildGame({ sandboxId, prompt, history, meter, emit, signal }: BuildOptions): Promise<void> {
   let current: BuildStepId = 'scaffold';
   const step = async <T>(id: BuildStepId, work: () => Promise<T>): Promise<T> => {
     current = id;
@@ -97,7 +108,7 @@ async function buildGame({ sandboxId, prompt, history, emit, signal }: BuildOpti
 
     const logs = followLogs(sandboxId, emit);
     try {
-      await step('write', () => runAgent({ sandboxId, prompt, isFirstBuild: history.length === 0, history, emit, signal }));
+      await step('write', () => runAgent({ sandboxId, prompt, isFirstBuild: history.length === 0, history, meter, emit, signal }));
       // Runs even after Stop, so whatever was written so far can still be played.
       const url = await step('preview', () => startPreviewServer(sandboxId));
       emit({ type: 'preview', url });

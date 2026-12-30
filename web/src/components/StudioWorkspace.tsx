@@ -4,6 +4,7 @@ import { motion } from 'framer-motion';
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import { useStudioStore } from '@/lib/store';
 import { sendPrompt } from '@/lib/studio-client';
+import { AccountMenu } from './AccountMenu';
 import { BuildProgress } from './BuildProgress';
 import { ChatPanel } from './ChatPanel';
 import { Wordmark } from './Logo';
@@ -79,7 +80,12 @@ export function StudioWorkspace() {
             </button>
           ))}
         </div>
-        <StatusBadge />
+        <div className="flex items-center gap-3">
+          <div className="max-md:hidden">
+            <AccountMenu />
+          </div>
+          <StatusBadge />
+        </div>
       </motion.header>
 
       <div ref={layout} className="flex min-h-0 flex-1">

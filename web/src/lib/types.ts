@@ -65,6 +65,20 @@ export interface ChatRequest {
   history: HistoryTurn[];
 }
 
+export interface UsageSummary {
+  buildsLeft: number;
+  buildsPerDay: number;
+}
+
+/** What GET /api/me returns. */
+export type Account =
+  | { mode: 'open' }
+  | { mode: 'locked'; message: string }
+  | {
+      mode: 'login';
+      user: { name: string; login: string; image: string | null; invited: boolean; usage: UsageSummary } | null;
+    };
+
 /** Everything POST /api/chat can stream, one JSON object per SSE `data:` line. */
 export type AgentStreamEvent =
   | { type: 'step'; id: BuildStepId; state: BuildStepState }

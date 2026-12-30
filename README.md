@@ -26,6 +26,7 @@ Type an idea in chat. Each game gets its own sandbox, where an agent writes Type
 - **Smooth on slow GPUs.** The engine lowers its own resolution when frames take too long.
 - **Crash to fix in one click.** Runtime errors in the preview show up in the studio, with a button that sends them to the agent.
 - **Works with no keys.** Mock Mode runs entirely on your machine, with five playable games and a demo agent.
+- **Safe to share.** GitHub sign-in, an invite list and daily spending limits protect your API keys once it is online.
 - **Yours to keep.** Export any game as a zip that runs with `npm install && npm run dev`.
 
 ## Architecture
@@ -49,13 +50,13 @@ flowchart LR
 | --- | --- |
 | `web/src/components` | The studio: landing page, 3D diorama, chat, build progress, preview, code and terminal |
 | `web/src/app/api` | Sandbox and chat routes. `/api/chat` streams Server-Sent Events |
-| `web/src/lib` | Agent loop, tools, Daytona client, Mock Mode sandbox and the Zustand store |
+| `web/src/lib` | Agent loop, tools, Daytona client, Mock Mode sandbox, login, limits and the Zustand store |
 | `web/demo-games` | Games that the demo agent installs in Mock Mode |
 | `sandbox-template` | The Vite, TypeScript and Three.js project that every new game starts from |
 
 ## Prerequisites
 
-- [Node.js](https://nodejs.org) 22 or newer. Exported games also run on Node.js 20.19.
+- [Node.js](https://nodejs.org) 22.13 or newer. Exported games also run on Node.js 20.19.
 - Optional: a [Daytona](https://app.daytona.io/dashboard/keys) API key for real sandboxes.
 - Optional: an [Anthropic](https://platform.claude.com/settings/keys) or [OpenAI](https://platform.openai.com/api-keys) API key for games built from your own prompts.
 
@@ -106,7 +107,18 @@ All of them are optional. They go in `web/.env.local`.
 | `OPENAI_API_KEY` | | Turns on the OpenAI agent |
 | `AI_PROVIDER` | Whichever key is set | `anthropic` or `openai`. Anthropic wins when both keys are set |
 | `AI_MODEL` | `claude-opus-5-6` or `gpt-6.3-astra` | Any tool-calling model of the chosen provider |
-| `NEXT_PUBLIC_APP_URL` | `http://localhost:3000` | Public address of the studio, used for link previews |
+| `APP_URL` | `http://localhost:3000` | Public address of the studio, used for sign-in and link previews. Render fills it in |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | | GitHub OAuth app for sign-in |
+| `BETTER_AUTH_SECRET` | | Random text of 32 characters or more that protects sessions |
+| `ALLOWED_GITHUB_USERS` | Nobody | GitHub usernames that may build, separated by commas. `*` lets everyone in |
+| `DATA_DIR` | `.data` | Folder for accounts and usage records |
+| `DAILY_BUILDS_PER_USER` | `10` | Prompts one person can send per day |
+| `DAILY_NEW_GAMES_PER_USER` | `5` | New sandboxes one person can start per day |
+| `MAX_SAVED_GAMES_PER_USER` | `3` | Sandboxes kept per person. A new game deletes their oldest one |
+| `DAILY_AI_USD_PER_USER` | `3` | AI spending per person per day, in dollars |
+| `DAILY_AI_USD_TOTAL` | `10` | AI spending per day for everyone together |
+| `MAX_BUILDS_AT_ONCE` | `3` | Builds that can run at the same time |
+| `AI_INPUT_USD_PER_MTOK`, `AI_OUTPUT_USD_PER_MTOK` | Built-in list | Prices for a model that `web/src/lib/prices.ts` does not list |
 
 `claude-opus-5-6` needs an Anthropic organization with 30-day data retention. With zero data retention, set `AI_MODEL=claude-opus-5-5`.
 
@@ -135,9 +147,48 @@ Good follow-ups: "add a boss at 500 points", "make it feel heavier", "add a high
 
 **Keys do nothing in the game.** Click the game, or use the Focus input button, so that the preview has the keyboard.
 
-## Before you deploy it
+## Put it online
 
-The API routes have no login. Anyone who can open the site can create sandboxes and spend your AI credits, so add authentication and rate limits first. Mock Mode also needs a single long-running server, because games live in its memory.
+The studio decides by itself how much protection it needs:
+
+| Setup | What happens |
+| --- | --- |
+| No keys | Open to everyone. The demo agent runs and nothing costs money |
+| Keys, on your machine with `npm run dev` | Open, for you |
+| Keys, on a production server without login settings | Locked. Nothing that costs money runs |
+| Login settings | GitHub sign-in, your invite list and daily limits |
+
+### On Render
+
+[render.yaml](render.yaml) describes one server and a 1 GB disk, about $7.25 a month at Render's prices in December 2026. Free servers have no disk, so they would forget everyone's usage at each restart.
+
+1. In [Render](https://dashboard.render.com/blueprints), create a Blueprint from this repository. Fill in `DAYTONA_API_KEY`, `ANTHROPIC_API_KEY` and `ALLOWED_GITHUB_USERS`. Put `later` in the two GitHub fields for now. Nobody can sign in with that.
+2. Copy the address that Render gives the server, such as `https://spawnengine.onrender.com`.
+3. Create a [GitHub OAuth app](https://github.com/settings/applications/new) with that address as the homepage and `https://YOUR-ADDRESS/api/auth/callback/github` as the callback URL.
+4. Put its client ID and a new client secret in the server's environment settings on Render, then save and deploy.
+5. Set monthly spending limits at [Anthropic](https://platform.claude.com/settings/limits) and Daytona too. They still hold if something here goes wrong.
+
+To use OpenAI, add `OPENAI_API_KEY` in the environment settings. With your own domain, set `APP_URL` to it and change the callback URL to match.
+
+### On another host
+
+The [Dockerfile](Dockerfile) runs anywhere that gives you one long-running server, a disk mounted at `/data`, HTTPS and responses that can stream for 15 minutes. Do not run two copies: running builds and Mock Mode games live in memory, and the usage records are one SQLite file. Serverless hosts such as Vercel do not fit for the same reason.
+
+### What survives a restart
+
+| | Kept |
+| --- | --- |
+| Accounts, sessions, game owners and usage | Yes, in `DATA_DIR` |
+| Daytona sandboxes | Yes, at Daytona |
+| The agent's full memory of a chat | No. It gets a text recap from the open browser tab and reads the code again |
+| A build that is running | It gets up to 5 minutes to finish on Render, then it stops. Written files are kept |
+| Mock Mode games | No |
+
+### How the limits count
+
+Each AI response is charged at the provider's list price. An answer is cut off when it reaches the budget, and a stopped one is charged at a high estimate. The size of the prompt is only known afterwards, so a day can end slightly over budget. Daytona time is not priced here. It is held down by the new game and saved game limits, and idle sandboxes stop after 30 minutes.
+
+`npm run build && npm test` checks sign-in, ownership and every limit against fake GitHub, Anthropic and OpenAI servers.
 
 ## Design
 
