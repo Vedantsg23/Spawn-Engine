@@ -184,6 +184,17 @@ test('with no keys and no login settings, Mock Mode works without an account', a
   const game = await (await fetch(`${base}/api/sandbox/create`, { method: 'POST' })).json();
   const chat = await fetch(`${base}/api/chat`, { method: 'POST', body: JSON.stringify({ sandboxId: game.id, prompt: 'a neon runner' }) });
   assert.match(await chat.text(), /"type":"done"/);
+  // A follow-up can ask for a different kind of game.
+  const ask = async (prompt) => {
+    const answer = await (await fetch(`${base}/api/chat`, { method: 'POST', body: JSON.stringify({ sandboxId: game.id, prompt, history: [{ role: 'user', text: 'a neon runner' }] }) })).text();
+    return [...answer.matchAll(/"assistant_delta","text":("(?:[^"\\]|\\.)*")/g)].map((match) => JSON.parse(match[1])).join('');
+  };
+  assert.match(await ask('i want a maze'), /Gravity Maze is ready/);
+  assert.match(await ask('i want track'), /Neon Rooftop Runner is ready/);
+  assert.doesNotMatch(await ask('another game'), /Neon Rooftop Runner is ready/);
+  const refusal = await ask('add a cooking contest');
+  assert.match(refusal, /load another ready-made game/);
+  assert.doesNotMatch(refusal, /env\.local/);
   // A prompt that no ready-made game fits does not always give the same one.
   const picked = new Set();
   for (let index = 0; index < 12; index += 1) {

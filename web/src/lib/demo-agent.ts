@@ -10,18 +10,21 @@ import type { AgentRun } from './agent';
  * and can adjust the numbers in their TUNING block. It never claims to do more.
  */
 
-interface DemoGame {
-  match: RegExp;
+interface Game {
   title: string;
   source: () => Promise<string>;
   controls: string;
+}
+
+interface DemoGame extends Game {
+  match: RegExp;
 }
 
 const MAIN = 'src/game/main.ts';
 
 const GAMES: readonly DemoGame[] = [
   {
-    match: /\b(runner|running|rooftops?|endless|drones?|parkour|rac(e|er|ing)|cars?|driv(e|ing)|bikes?|hoverboard|skat(e|ing)|ski(ing)?|snowboard|flappy|dino|train|subway)\b/i,
+    match: /\b(runner|running|rooftops?|endless|drones?|parkour|rac(es?|er|ing)|tracks?|roads?|speedway|cars?|driv(e|ing)|bikes?|hoverboard|skat(e|ing)|ski(ing)?|snowboard|flappy|dino|train|subway)\b/i,
     title: 'Neon Rooftop Runner',
     source: () => readDemoGame('neon-runner'),
     controls: 'Steer with A and D, jump with Space, and press Space again in the air to double jump.',
@@ -47,7 +50,7 @@ const GAMES: readonly DemoGame[] = [
 ];
 
 /** The game that comes with the sandbox template. */
-const FALLBACK: Omit<DemoGame, 'match'> = {
+const FALLBACK: Game = {
   title: 'Neon Orb Arena',
   source: async () => {
     const main = (await readTemplateFiles()).find((file) => file.path === MAIN);
@@ -56,6 +59,14 @@ const FALLBACK: Omit<DemoGame, 'match'> = {
   },
   controls: 'Move with WASD or the arrow keys, and jump with Space.',
 };
+
+const ALL_GAMES: readonly Game[] = [FALLBACK, ...GAMES];
+
+/** Visitors of a hosted studio cannot add a key, so only its owner is mentioned there. */
+const HOW_TO_GET_MORE =
+  process.env.NODE_ENV === 'production'
+    ? 'This studio can build any game you describe once the owner of this site adds an AI key.'
+    : 'To build any game you describe, add `GEMINI_API_KEY`, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` to `web/.env.local` and restart the app.';
 
 type TuningKey = 'speed' | 'jump' | 'gravity' | 'sky' | 'fireRate' | 'asteroidSpeed';
 
@@ -121,29 +132,34 @@ export async function runDemoAgent(run: AgentRun): Promise<void> {
   const { source, applied } = applyTweaks(current, run.prompt);
   const requested = GAMES.find((item) => item.match.test(run.prompt));
 
-  // After a reset the first message can be a change to the starter game, not a new game.
-  if (run.isFirstBuild && (requested || applied.length === 0)) {
-    const all = [FALLBACK, ...GAMES];
-    const game = requested ?? all[Math.floor(Math.random() * all.length)] ?? FALLBACK;
-    const choice = requested
-      ? `The closest of its five ready-made games is **${game.title}**`
-      : `None of its five ready-made games is like that, so I picked **${game.title}** for you`;
-    await say(run, `No AI key is set, so this is the demo agent. It cannot build new games. ${choice}, and I'm loading it now.\n\n`);
+  const load = async (game: Game, intro: string): Promise<void> => {
+    await say(run, `${intro}, and I'm loading it now.\n\n`);
     const gameSource = await game.source();
     if (run.signal.aborted) return;
     await call('write_file', { path: MAIN, content: gameSource });
     await call('run_command', { command: 'npx tsc --noEmit' });
-    await say(
-      run,
-      `${game.title} is ready. ${game.controls}\n\nYou can ask me for simple changes, such as a higher jump, more speed or a sunset sky. Add \`GEMINI_API_KEY\`, \`ANTHROPIC_API_KEY\` or \`OPENAI_API_KEY\` to build any game you describe.`,
-    );
-    return;
+    await say(run, `${game.title} is ready. ${game.controls}\n\nYou can ask me for simple changes, such as a higher jump, more speed or a sunset sky. ${HOW_TO_GET_MORE}`);
+  };
+  const others = ALL_GAMES.filter((game) => !current.includes(`title: '${game.title}'`));
+  const surprise = (games: readonly Game[]): Game => games[Math.floor(Math.random() * games.length)] ?? FALLBACK;
+
+  // After a reset the first message can be a change to the starter game, not a new game.
+  if (run.isFirstBuild && (requested || applied.length === 0)) {
+    const intro = 'No AI key is set, so this is the demo agent. It cannot build new games.';
+    if (requested) return load(requested, `${intro} The closest of its five ready-made games is **${requested.title}**`);
+    const game = surprise(ALL_GAMES);
+    return load(game, `${intro} None of its five ready-made games is like that, so I picked **${game.title}** for you`);
   }
 
   if (applied.length === 0) {
+    if (requested && others.includes(requested)) return load(requested, `The closest ready-made game to that is **${requested.title}**`);
+    if (/\b(another|different|other|new|next) (one|games?)\b|\bsomething else\b/i.test(run.prompt)) {
+      const game = surprise(others);
+      return load(game, `Here is a different one. I picked **${game.title}**`);
+    }
     await say(
       run,
-      'The demo agent can only change jump height, speed, gravity, fire rate and sky color in the games that use them. For anything else, add `GEMINI_API_KEY`, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` to `web/.env.local` and restart the app.',
+      `The demo agent cannot do that. It can change the jump, speed, gravity, fire rate or sky color in the games that use them, or load another ready-made game: ${joinList(others.map((game) => game.title))}. ${HOW_TO_GET_MORE}`,
     );
     return;
   }
