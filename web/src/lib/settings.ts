@@ -42,6 +42,7 @@ export type AccessMode =
   /** Login is needed but not set up, so nothing that spends money runs. */
   | 'locked';
 
+const PAID_KEYS = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'DAYTONA_API_KEY'] as const;
 const LOGIN_SETTINGS = ['DATABASE_URL', 'GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET', 'BETTER_AUTH_SECRET'] as const;
 
 export function missingLoginSettings(): string[] {
@@ -51,7 +52,7 @@ export function missingLoginSettings(): string[] {
 export function getAccessMode(): AccessMode {
   if (missingLoginSettings().length === 0) return 'login';
   const halfDone = Boolean(process.env.GITHUB_CLIENT_ID || process.env.GITHUB_CLIENT_SECRET);
-  const hasKeys = Boolean(process.env.ANTHROPIC_API_KEY || process.env.OPENAI_API_KEY || process.env.DAYTONA_API_KEY);
+  const hasKeys = PAID_KEYS.some((name) => process.env[name]);
   return halfDone || (hasKeys && process.env.NODE_ENV === 'production') ? 'locked' : 'open';
 }
 

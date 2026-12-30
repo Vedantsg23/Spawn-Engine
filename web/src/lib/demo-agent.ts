@@ -21,25 +21,25 @@ const MAIN = 'src/game/main.ts';
 
 const GAMES: readonly DemoGame[] = [
   {
-    match: /\b(runner|rooftops?|endless|drones?|parkour)\b/i,
+    match: /\b(runner|running|rooftops?|endless|drones?|parkour|rac(e|er|ing)|cars?|driv(e|ing)|bikes?|hoverboard|skat(e|ing)|ski(ing)?|snowboard|flappy|dino|train|subway)\b/i,
     title: 'Neon Rooftop Runner',
     source: () => readDemoGame('neon-runner'),
     controls: 'Steer with A and D, jump with Space, and press Space again in the air to double jump.',
   },
   {
-    match: /\b(space|spaceship|shoot(er|ing)?|asteroids?|lasers?|galaxy)\b/i,
+    match: /\b(space|spaceship|shoot(er|ing)?|asteroids?|lasers?|galaxy|planes?|fly(ing)?|flight|guns?|tanks?|war|zombies?|aliens?|star|rockets?|jets?)\b/i,
     title: 'Low-Poly Space Shooter',
     source: () => readDemoGame('space-shooter'),
     controls: 'Fly with WASD or the arrow keys, and hold Space or click to fire.',
   },
   {
-    match: /\b(maze|gravity|puzzle|labyrinth|marble)\b/i,
+    match: /\b(maze|gravity|puzzles?|labyrinth|marbles?|balls?|golf|pinball|chess|escape|dungeon|sokoban|rolling)\b/i,
     title: 'Gravity Maze',
     source: () => readDemoGame('gravity-maze'),
     controls: 'Roll with WASD or the arrow keys, and press Space to flip gravity.',
   },
   {
-    match: /\b(voxel|block(s|y)?|cubes?|seekers?|chase|island)\b/i,
+    match: /\b(voxel|block(s|y)?|cubes?|seekers?|chase|islands?|minecraft|roblox|snake|pac-?man|tag|survival|monsters?|ghosts?|horror)\b/i,
     title: 'Voxel Arena',
     source: () => readDemoGame('voxel-arena'),
     controls: 'Run with WASD or the arrow keys, jump with Space, and keep away from the seekers.',
@@ -123,18 +123,19 @@ export async function runDemoAgent(run: AgentRun): Promise<void> {
 
   // After a reset the first message can be a change to the starter game, not a new game.
   if (run.isFirstBuild && (requested || applied.length === 0)) {
-    const game = requested ?? FALLBACK;
-    await say(
-      run,
-      `No AI key is set, so this is the demo agent. The closest of its five prebuilt games is **${game.title}**, and I'm loading that now.\n\n`,
-    );
+    const all = [FALLBACK, ...GAMES];
+    const game = requested ?? all[Math.floor(Math.random() * all.length)] ?? FALLBACK;
+    const choice = requested
+      ? `The closest of its five ready-made games is **${game.title}**`
+      : `None of its five ready-made games is like that, so I picked **${game.title}** for you`;
+    await say(run, `No AI key is set, so this is the demo agent. It cannot build new games. ${choice}, and I'm loading it now.\n\n`);
     const gameSource = await game.source();
     if (run.signal.aborted) return;
     await call('write_file', { path: MAIN, content: gameSource });
     await call('run_command', { command: 'npx tsc --noEmit' });
     await say(
       run,
-      `${game.title} is ready. ${game.controls}\n\nYou can ask me for simple changes, such as a higher jump, more speed or a sunset sky. Add \`ANTHROPIC_API_KEY\` or \`OPENAI_API_KEY\` to build any game you describe.`,
+      `${game.title} is ready. ${game.controls}\n\nYou can ask me for simple changes, such as a higher jump, more speed or a sunset sky. Add \`GEMINI_API_KEY\`, \`ANTHROPIC_API_KEY\` or \`OPENAI_API_KEY\` to build any game you describe.`,
     );
     return;
   }
@@ -142,7 +143,7 @@ export async function runDemoAgent(run: AgentRun): Promise<void> {
   if (applied.length === 0) {
     await say(
       run,
-      'The demo agent can only change jump height, speed, gravity, fire rate and sky color in the games that use them. For anything else, add `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` to `web/.env.local` and restart the app.',
+      'The demo agent can only change jump height, speed, gravity, fire rate and sky color in the games that use them. For anything else, add `GEMINI_API_KEY`, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` to `web/.env.local` and restart the app.',
     );
     return;
   }

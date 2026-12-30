@@ -36,7 +36,7 @@ export interface ChatMessage {
 }
 
 export type SandboxMode = 'mock' | 'daytona';
-export type AgentProvider = 'anthropic' | 'openai' | 'demo';
+export type AgentProvider = 'anthropic' | 'openai' | 'gemini' | 'demo';
 
 export interface SandboxSession {
   id: string;

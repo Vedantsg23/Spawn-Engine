@@ -27,7 +27,7 @@ async function freshDatabase() {
 async function startApp(settings) {
   const port = (nextPort += 1);
   const base = `http://localhost:${port}`;
-  const blank = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'DAYTONA_API_KEY', 'GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET', 'BETTER_AUTH_SECRET', 'DATABASE_URL', 'VERCEL', 'AI_PROVIDER', 'AI_MODEL'];
+  const blank = ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'DAYTONA_API_KEY', 'GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET', 'BETTER_AUTH_SECRET', 'DATABASE_URL', 'VERCEL', 'AI_PROVIDER', 'AI_MODEL'];
   if (settings.GITHUB_CLIENT_ID) settings = { ...settings, DATABASE_URL: settings.DATABASE_URL ?? (await freshDatabase()) };
   const env = { ...process.env, ...Object.fromEntries(blank.map((name) => [name, ''])), APP_URL: base, USE_MOCK_SANDBOX: 'true', ...settings };
   const child = spawn(process.execPath, ['--import', './tests/fake-github.mjs', 'node_modules/next/dist/bin/next', 'start', '-p', String(port)], { cwd: web, env });
@@ -42,9 +42,10 @@ async function startApp(settings) {
   throw new Error(`The app did not start:\n${log}`);
 }
 
-/** Answers like the Anthropic and OpenAI APIs. The prompt decides what happens. */
+/** Answers like the Anthropic, OpenAI and Gemini APIs. The prompt decides what happens. */
 let modelCalls = 0;
 let lastMaxTokens = 0;
+const geminiRequests = [];
 const fakeModels = createServer(async (request, response) => {
   let text = '';
   for await (const chunk of request) text += chunk;
@@ -56,6 +57,32 @@ const fakeModels = createServer(async (request, response) => {
     const usage = { input_tokens: 200_000, input_tokens_details: { cached_tokens: 100_000, cache_write_tokens: 0 }, output_tokens: 50_000, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 250_000 };
     const event = { type: 'response.completed', sequence_number: 1, response: { id: 'resp_1', model: body.model, status: 'completed', output: [], usage } };
     return response.end(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+  }
+  if (request.url.includes('/interactions')) {
+    modelCalls += 1;
+    geminiRequests.push(body);
+    if (text.includes('BUSY')) {
+      response.writeHead(400, { 'Content-Type': 'application/json' });
+      return response.end(JSON.stringify({ error: { code: 400, message: 'API key not valid.', status: 'INVALID_ARGUMENT' } }));
+    }
+    const isFirst = body.input.at(-1).type === 'user_input';
+    const steps = isFirst
+      ? [
+          [{ type: 'thought' }, { type: 'thought_signature', signature: 'signed-thought' }],
+          [{ type: 'function_call', id: 'call_1', name: 'write_file', arguments: {} }, ...['{"path":"src/game/no', 'te.ts","content":"export {};"}'].map((part) => ({ type: 'arguments_delta', arguments: part }))],
+        ]
+      : [[{ type: 'model_output' }, { type: 'text', text: 'All ' }, { type: 'text', text: 'done' }]];
+    response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    const send = (event) => response.write(`event: ${event.event_type}\ndata: ${JSON.stringify(event)}\n\n`);
+    steps.forEach(([step, ...deltas], index) => {
+      send({ event_type: 'step.start', index, step });
+      for (const delta of deltas) send({ event_type: 'step.delta', index, delta });
+      send({ event_type: 'step.stop', index });
+    });
+    // On Gemini Helium: 100k fresh input is $0.1875, 100k cached is $0.0075 and 100k output with thinking is $0.75.
+    const usage = { total_input_tokens: 200_000, total_cached_tokens: 100_000, total_output_tokens: 40_000, total_thought_tokens: 60_000, total_tokens: 300_000 };
+    send({ event_type: 'interaction.completed', interaction: { id: 'v1_1', status: isFirst ? 'requires_action' : 'completed', usage } });
+    return response.end('data: [DONE]\n\n');
   }
   const prompt = JSON.stringify(body.messages.at(-1));
   modelCalls += 1;
@@ -157,6 +184,14 @@ test('with no keys and no login settings, Mock Mode works without an account', a
   const game = await (await fetch(`${base}/api/sandbox/create`, { method: 'POST' })).json();
   const chat = await fetch(`${base}/api/chat`, { method: 'POST', body: JSON.stringify({ sandboxId: game.id, prompt: 'a neon runner' }) });
   assert.match(await chat.text(), /"type":"done"/);
+  // A prompt that no ready-made game fits does not always give the same one.
+  const picked = new Set();
+  for (let index = 0; index < 12; index += 1) {
+    const { id } = await (await fetch(`${base}/api/sandbox/create`, { method: 'POST' })).json();
+    const demo = await fetch(`${base}/api/chat`, { method: 'POST', body: JSON.stringify({ sandboxId: id, prompt: 'a cooking game' }) });
+    picked.add(/Wrote (\d+) lines/.exec(await demo.text())?.[1]);
+  }
+  assert.ok(picked.size > 1);
   assert.equal((await fetch(`${base}/api/sandbox/export?sandboxId=${game.id}`)).status, 200);
 });
 
@@ -164,6 +199,7 @@ test('with a key but no login settings, a production server stays locked', async
   const before = modelCalls;
   const base = await startApp(ai);
   await assertAllRefuse(base, 503);
+  await assertAllRefuse(await startApp({ GEMINI_API_KEY: 'test', GOOGLE_GEMINI_BASE_URL: ai.ANTHROPIC_BASE_URL }), 503);
   assert.equal(modelCalls, before);
 });
 
@@ -259,6 +295,31 @@ test('OpenAI usage counts against the same budget', async () => {
   assert.equal((await ivy.me()).usage.buildsLeft, 9, '$2.84 is just under the budget');
   // One cent is left, which is too little to ask for another answer.
   assert.match((await ivy.build(game.id)).text, /AI budget is used up/);
+});
+
+test('Gemini builds a game, remembers it and counts against the same budget', async () => {
+  const settings = { GEMINI_API_KEY: 'test', GOOGLE_GEMINI_BASE_URL: ai.ANTHROPIC_BASE_URL, ...LOGIN, ALLOWED_GITHUB_USERS: '*', DAILY_AI_USD_PER_USER: '1.9', DAILY_AI_USD_TOTAL: '100' };
+  const base = await startApp(settings);
+  const lee = await signIn(base, 'lee');
+  const { body: game } = await lee.newGame();
+  assert.equal(game.model, 'gemini-helium');
+  const { text } = await lee.build(game.id);
+  assert.match(text, /"type":"done"/);
+  assert.match(text, /"type":"tool_result","id":"call_1","ok":true/);
+  assert.equal((await lee.me()).usage.buildsLeft, 9, '$1.89 is just under the budget');
+
+  const second = geminiRequests.at(-1);
+  assert.equal(second.store, false);
+  const [, thought, call, result] = second.input;
+  assert.deepEqual(thought, { type: 'thought', signature: 'signed-thought' }, 'thoughts go back unchanged');
+  assert.deepEqual(call.arguments, { path: 'src/game/note.ts', content: 'export {};' });
+  assert.equal(result.call_id, 'call_1');
+  // One cent is left, which is too little to ask for another answer.
+  assert.match((await lee.build(game.id)).text, /AI budget is used up/);
+
+  const max = await signIn(base, 'max');
+  const { body: other } = await max.newGame();
+  assert.match((await max.build(other.id, 'BUSY')).text, /Check GEMINI_API_KEY/);
 });
 
 test('a long build carries on in parts and counts once', async () => {

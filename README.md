@@ -36,7 +36,7 @@ flowchart LR
   user([Your prompt]) --> ui[Next.js Studio UI]
   ui -- POST /api/chat --> agent[AI agent loop]
   agent -- Server-Sent Events --> ui
-  agent <-- tool calls --> llm[(Anthropic or OpenAI)]
+  agent <-- tool calls --> llm[(Gemini, Anthropic or OpenAI)]
   agent -- write_file, read_file, run_command --> sandbox
   subgraph sandbox [Daytona sandbox]
     vite[Vite dev server] --> game[Three.js game on src/engine]
@@ -58,7 +58,7 @@ flowchart LR
 
 - [Node.js](https://nodejs.org) 22.13 or newer. Exported games also run on Node.js 20.19.
 - Optional: a [Daytona](https://app.daytona.io/dashboard/keys) API key for real sandboxes.
-- Optional: an [Anthropic](https://platform.claude.com/settings/keys) or [OpenAI](https://platform.openai.com/api-keys) API key for games built from your own prompts.
+- Optional: a [Gemini](https://aistudio.google.com/apikey), [Anthropic](https://platform.claude.com/settings/keys) or [OpenAI](https://platform.openai.com/api-keys) API key for games built from your own prompts.
 
 ## Local setup
 
@@ -88,7 +88,7 @@ You can add only an AI key and stay in Mock Mode. The agent then writes real gam
    ```
 
 2. In `web/.env.local`, set `USE_MOCK_SANDBOX=false` and `DAYTONA_API_KEY`.
-3. Set `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`.
+3. Set `GEMINI_API_KEY`, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. Without a Daytona key, AI games still work in Mock Mode.
 4. Restart `npm run dev`. The badge in the top right corner should say "Daytona sandbox" once a build starts.
 
 Sandboxes stop after 30 idle minutes and are deleted a day after that. New Game and Reset Sandbox delete them right away.
@@ -105,8 +105,9 @@ All of them are optional. They go in `web/.env.local`.
 | `DAYTONA_TARGET` | Account default | Region for new sandboxes, such as `us` or `eu` |
 | `ANTHROPIC_API_KEY` | | Turns on the Anthropic agent |
 | `OPENAI_API_KEY` | | Turns on the OpenAI agent |
-| `AI_PROVIDER` | Whichever key is set | `anthropic` or `openai`. Anthropic wins when both keys are set |
-| `AI_MODEL` | `claude-opus-5-6` or `gpt-6.3-astra` | Any tool-calling model of the chosen provider |
+| `GEMINI_API_KEY` | | Turns on the Gemini agent. Google may use what is sent with a free key to improve its products |
+| `AI_PROVIDER` | Whichever key is set | `anthropic`, `openai` or `gemini`. With several keys set, the first in that order wins |
+| `AI_MODEL` | `claude-opus-5-6`, `gpt-6.3-astra` or `gemini-helium` | Any tool-calling model of the chosen provider |
 | `APP_URL` | `http://localhost:3000` | Public address of the studio, used for sign-in and link previews. Vercel fills it in |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | | GitHub OAuth app for sign-in |
 | `BETTER_AUTH_SECRET` | | Random text of 32 characters or more that protects sessions |
@@ -163,7 +164,7 @@ The studio decides by itself how much protection it needs:
 1. Import this repository in [Vercel](https://vercel.com/new) with `web` as the root directory. Deployed like this, with no keys, it is an open demo in Mock Mode.
 2. In the project's **Storage** tab, create a **Neon** Postgres database and connect it to Production only. Vercel adds `DATABASE_URL` for you.
 3. Create a [GitHub OAuth app](https://github.com/settings/applications/new). The callback URL is `https://YOUR-ADDRESS/api/auth/callback/github`.
-4. In **Settings, Environment Variables**, add these for Production only: `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `BETTER_AUTH_SECRET`, `ALLOWED_GITHUB_USERS`, `ANTHROPIC_API_KEY`, `DAYTONA_API_KEY` and `USE_MOCK_SANDBOX=false`.
+4. In **Settings, Environment Variables**, add these for Production only: `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `BETTER_AUTH_SECRET`, `ALLOWED_GITHUB_USERS`, and one AI key, such as `GEMINI_API_KEY`. For real sandboxes, also add `DAYTONA_API_KEY` and `USE_MOCK_SANDBOX=false`. Without them, AI games run in the browser and are kept for up to a day.
    When you create the Daytona key, keep "Also allow this key on Daytona v0" on. The app uses that version of its API.
 5. Redeploy. The tables are created at the first visit.
 6. Set monthly spending limits at [Anthropic](https://platform.claude.com/spending/spend-limits) and Daytona too. They still hold if something here goes wrong.
@@ -188,7 +189,7 @@ Vercel's free plan ends every request after 5 minutes, so a long build runs in u
 
 Each AI response is charged at the provider's list price. An answer is cut off when it reaches the budget, and a stopped one is charged at a high estimate. The size of the prompt is only known afterwards, so a day can end slightly over budget. Daytona time is not priced here. It is held down by the new game and saved game limits, and idle sandboxes stop after 30 minutes.
 
-`npm run build && npm test` checks sign-in, ownership and every limit against fake GitHub, Anthropic and OpenAI servers. It needs `TEST_DATABASE_URL`, a Postgres server where it may create and drop databases.
+`npm run build && npm test` checks sign-in, ownership and every limit against fake GitHub, Anthropic, OpenAI and Gemini servers. It needs `TEST_DATABASE_URL`, a Postgres server where it may create and drop databases.
 
 ## Design
 

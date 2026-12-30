@@ -1,5 +1,6 @@
 import 'server-only';
 import Anthropic from '@anthropic-ai/sdk';
+import { GoogleGenAI, type Interactions } from '@google/genai';
 import OpenAI from 'openai';
 import type { Clock } from './clock';
 import { loadConversation, saveConversation } from './conversations';
@@ -29,7 +30,8 @@ export interface AgentConfig {
   model: string | null;
 }
 
-const DEFAULT_MODELS = { anthropic: 'claude-opus-5-6', openai: 'gpt-6.3-astra' } as const;
+const DEFAULT_MODELS = { anthropic: 'claude-opus-5-6', openai: 'gpt-6.3-astra', gemini: 'gemini-helium' } as const;
+const PROVIDERS = ['anthropic', 'openai', 'gemini'] as const;
 const MAX_TURNS = 24;
 const MAX_STREAM_RETRIES = 2;
 /** A response only starts while this much of the part is left, so that it has time to finish. */
@@ -45,9 +47,9 @@ export class AgentError extends Error {
 
 export function getAgentConfig(): AgentConfig {
   const requested = process.env.AI_PROVIDER?.trim().toLowerCase();
-  const keys = { anthropic: process.env.ANTHROPIC_API_KEY, openai: process.env.OPENAI_API_KEY };
-  const candidates = requested === 'openai' ? (['openai'] as const) : requested === 'anthropic' ? (['anthropic'] as const) : (['anthropic', 'openai'] as const);
-  const provider = candidates.find((name) => keys[name]);
+  const keys = { anthropic: process.env.ANTHROPIC_API_KEY, openai: process.env.OPENAI_API_KEY, gemini: process.env.GEMINI_API_KEY };
+  const chosen = PROVIDERS.find((name) => name === requested);
+  const provider = (chosen ? [chosen] : PROVIDERS).find((name) => keys[name]);
   if (!provider) return { provider: 'demo', model: null };
   return { provider, model: process.env.AI_MODEL?.trim() || DEFAULT_MODELS[provider] };
 }
@@ -56,14 +58,16 @@ export async function runAgent(run: AgentRun): Promise<AgentResult> {
   const { provider, model } = getAgentConfig();
   if (provider === 'anthropic' && model) return runAnthropic(run, model);
   if (provider === 'openai' && model) return runOpenAI(run, model);
+  if (provider === 'gemini' && model) return runGemini(run, model);
   await runDemoAgent(run);
   return 'finished';
 }
 
-/** Saved after each run. A conversation with the other provider is ignored. */
+/** Saved after each run. A conversation with another provider is ignored. */
 type SavedConversation =
   | { provider: 'anthropic'; messages: Anthropic.Beta.BetaMessageParam[] }
-  | { provider: 'openai'; previousId?: string; input: OpenAI.Responses.ResponseInput; contextTokens: number };
+  | { provider: 'openai'; previousId?: string; input: OpenAI.Responses.ResponseInput; contextTokens: number }
+  | { provider: 'gemini'; steps: Interactions.Step[] };
 
 async function loadSaved<P extends SavedConversation['provider']>(run: AgentRun, provider: P) {
   const saved = (await loadConversation(run.sandboxId)) as SavedConversation | null;
@@ -411,6 +415,175 @@ function describeOpenAIError(error: unknown, model: string): Error {
   if (error instanceof OpenAI.APIConnectionError) return new AgentError('Could not reach the OpenAI API. Check your connection.');
   if (error instanceof OpenAI.APIError) return new AgentError(`OpenAI API error ${error.status ?? ''}: ${error.message}`);
   return error instanceof Error ? error : new Error(String(error));
+}
+
+// --- Gemini ------------------------------------------------------------------
+
+const GEMINI_TOOLS: Interactions.Tool[] = TOOLS.map((tool) => ({
+  type: 'function',
+  name: tool.name,
+  description: tool.description,
+  parameters: tool.parameters,
+}));
+
+/** The most that Gemini writes in one normal response, thinking included. */
+const GEMINI_MAX_OUTPUT = 65_536;
+
+async function runGemini(run: AgentRun, model: string): Promise<AgentResult> {
+  const { sandboxId, meter, clock, emit } = run;
+  const signal = AbortSignal.any([run.signal, clock.timeUp]);
+  const client = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+  const saved = (await loadSaved(run, 'gemini'))?.steps;
+  // The whole conversation is sent each time, so a game can be picked up again after Google has forgotten it.
+  const steps: Interactions.Step[] = [...(saved ?? [])];
+  if (!run.isNextPart) steps.push({ type: 'user_input', content: [{ type: 'text', text: saved ? run.prompt : withRecap(run) }] });
+  // Steps are only added in whole turns, so a stopped or failed run never leaves an unanswered tool call.
+  const save = (): Promise<void> => saveConversation(sandboxId, { provider: 'gemini', steps } satisfies SavedConversation);
+
+  for (let turn = 0; turn < MAX_TURNS; turn += 1) {
+    const startedEarly = clock.hasShare(0.9);
+    if (!clock.hasShare(SHARE_TO_START)) {
+      await save();
+      return 'paused';
+    }
+    let answer: GeminiAnswer;
+    const maxTokens = await maxOutput(meter, model, GEMINI_MAX_OUTPUT);
+    const exchange = new Exchange(SYSTEM_PROMPT.length + JSON.stringify(steps).length);
+    try {
+      const stream = await client.interactions.create(
+        {
+          model,
+          system_instruction: SYSTEM_PROMPT,
+          tools: GEMINI_TOOLS,
+          input: steps,
+          store: false,
+          stream: true,
+          // One request at a time, so that each is checked against the budget.
+          automatic_continuation: false,
+          generation_config: {
+            max_output_tokens: maxTokens,
+            // Older models do not all accept a level.
+            ...(/^gemini-(helium|4-)/.test(model) && { thinking_level: 'medium' as const }),
+            stream_function_call_arguments: true,
+          },
+        },
+        { signal },
+      );
+      answer = await readGeminiAnswer(stream, emit, exchange);
+    } catch (error) {
+      if (exchange.started || isAbort(error, signal)) await meter.charge(exchange.interruptedCost(model));
+      if (run.signal.aborted) return 'finished';
+      if (clock.timeUp.aborted) {
+        if (startedEarly) throw new AgentError(TOO_SLOW);
+        await save();
+        return 'paused';
+      }
+      throw describeGeminiError(error, model);
+    }
+
+    const { usage, status } = answer;
+    const isCutOff = status === 'incomplete' || status === 'requires_continuation';
+    if (usage) {
+      const cacheRead = usage.total_cached_tokens ?? 0;
+      await meter.charge(
+        costInUsd(model, {
+          input: 0,
+          cacheWrite: Math.max(0, (usage.total_input_tokens ?? 0) - cacheRead),
+          cacheRead,
+          output: (usage.total_output_tokens ?? 0) + (usage.total_thought_tokens ?? 0),
+        }),
+      );
+    } else {
+      await meter.charge(exchange.interruptedCost(model));
+    }
+    if (!status) throw new AgentError('The connection to Gemini closed early. Try again.');
+    if (isCutOff && maxTokens < GEMINI_MAX_OUTPUT) throw new AgentError(BUDGET_GONE);
+    if (isCutOff) throw new AgentError('The response hit the length limit before it finished. Ask for a smaller change.');
+    if (status !== 'completed' && status !== 'requires_action') {
+      throw new AgentError('Gemini stopped without an answer. Try describing the game in a different way.');
+    }
+    emit({ type: 'log', text: `[agent] ${model}: ${usage?.total_output_tokens ?? 0} tokens written, ${usage?.total_cached_tokens ?? 0} read from cache` });
+
+    const results: Interactions.Step[] = [];
+    for (const step of answer.steps) {
+      if (step.type !== 'function_call') continue;
+      if (run.signal.aborted) return 'finished';
+      const { ok, output } = await executeTool(sandboxId, step.id, step.name, step.arguments, emit, clock.secondsLeft());
+      results.push({ type: 'function_result', call_id: step.id, name: step.name, result: output, is_error: !ok });
+    }
+    steps.push(...answer.steps, ...results);
+    await save();
+    if (results.length === 0) return 'finished';
+  }
+  throw new AgentError(`Stopped after ${MAX_TURNS} steps. The game so far is saved, so you can ask me to continue.`);
+}
+
+interface GeminiAnswer {
+  /** Complete steps, thoughts and their signatures included, because Gemini needs them back unchanged. */
+  steps: Interactions.Step[];
+  /** Missing when the stream ended too soon. */
+  status?: string;
+  usage?: Interactions.Usage;
+}
+
+async function readGeminiAnswer(stream: AsyncIterable<Interactions.InteractionSSEEvent>, emit: EmitEvent, exchange: Exchange): Promise<GeminiAnswer> {
+  const open = new Map<number, { step: Interactions.Step; json: string; progress?: ToolProgress }>();
+  const answer: GeminiAnswer = { steps: [] };
+  for await (const event of stream) {
+    exchange.started = true;
+    if (event.event_type === 'error') throw new AgentError(`Gemini error: ${event.error?.message ?? 'the response failed'}`);
+    if (event.event_type === 'interaction.completed') {
+      answer.status = event.interaction.status;
+      answer.usage = event.interaction.usage;
+    } else if (event.event_type === 'step.start') {
+      const { step } = event;
+      open.set(event.index, { step, json: '', progress: step.type === 'function_call' ? new ToolProgress(step.id, step.name, emit) : undefined });
+      if (step.type === 'model_output') for (const part of step.content ?? []) if (part.type === 'text') emit({ type: 'assistant_delta', text: part.text });
+    } else if (event.event_type === 'step.delta') {
+      const current = open.get(event.index);
+      if (!current) continue;
+      const { step } = current;
+      const { delta } = event;
+      if (delta.type === 'text' && step.type === 'model_output') {
+        const last = (step.content ??= []).at(-1);
+        if (last?.type === 'text') last.text += delta.text;
+        else step.content.push({ type: 'text', text: delta.text });
+        exchange.receive(delta.text);
+        emit({ type: 'assistant_delta', text: delta.text });
+      } else if (delta.type === 'thought_signature' && step.type === 'thought') {
+        step.signature = (step.signature ?? '') + (delta.signature ?? '');
+      } else if (delta.type === 'arguments_delta') {
+        current.json += delta.arguments ?? '';
+        exchange.receive(delta.arguments ?? '');
+        current.progress?.add(delta.arguments ?? '');
+      }
+    } else if (event.event_type === 'step.stop') {
+      const current = open.get(event.index);
+      if (!current) continue;
+      open.delete(event.index);
+      const { step, json } = current;
+      if (step.type === 'function_call' && json) {
+        const input = parseJson(json);
+        // Left empty when the JSON is broken. The tool then tells the model what is missing.
+        step.arguments = typeof input === 'object' && input !== null ? { ...input } : {};
+      }
+      if (step.type === 'model_output') emit({ type: 'assistant_delta', text: '\n\n' });
+      answer.steps.push(step);
+    }
+  }
+  return answer;
+}
+
+function describeGeminiError(error: unknown, model: string): Error {
+  if (!(error instanceof Error) || error instanceof AgentError) return error instanceof Error ? error : new Error(String(error));
+  const status: unknown = Reflect.get(error, 'status');
+  if (status === 401 || status === 403 || /api key/i.test(error.message)) return new AgentError('Google rejected the API key. Check GEMINI_API_KEY.');
+  if (status === 404) return new AgentError(`Gemini has no model called "${model}". Check AI_MODEL.`);
+  if (status === 429) {
+    return new AgentError('Gemini\'s rate limit is reached. The game so far is saved. Wait a minute and ask me to continue. Free keys also have a daily limit.');
+  }
+  if (typeof status === 'number') return new AgentError(`Gemini API error ${error.message}`);
+  return new AgentError('Could not reach the Gemini API. Try again.');
 }
 
 // --- Shared ------------------------------------------------------------------

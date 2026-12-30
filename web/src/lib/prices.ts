@@ -18,6 +18,14 @@ interface Price {
 
 // US dollars per million tokens, from the providers' price lists on 2026-12-30.
 const PRICES: Record<string, Price> = {
+  // From 2027 on, reading a prompt into Gemini's cache costs extra. Answers do not say how much was, so all new input counts as that.
+  'gemini-helium': { input: 1.5, cacheRead: 0.075, output: 7.5 },
+  'gemini-4-hydrogen': { input: 1.5, cacheRead: 0.075, output: 7.5 },
+  'gemini-4-neon': { input: 3, cacheRead: 0.15, output: 15 },
+  'gemini-4-carbon': { input: 4, cacheRead: 0.2, output: 20 },
+  // The price from January 2027.
+  'gemini-3.8-flash': { input: 1.5, cacheRead: 0.15, output: 7.5 },
+  'gemini-3.5-flash-lite': { input: 0.3, cacheRead: 0.03, output: 2.5 },
   'claude-fable-5-2': { input: 8, cacheRead: 0.2, output: 40 },
   'claude-opus-5-6': { input: 4, cacheRead: 0.2, output: 20 },
   'claude-opus-5-5': { input: 4, cacheRead: 0.2, output: 20 },
