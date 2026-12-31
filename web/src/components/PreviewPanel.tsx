@@ -17,11 +17,13 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { useAccountStore } from '@/lib/account';
 import { sendPrompt } from '@/lib/studio-client';
 import { useStudioStore, type StudioTab } from '@/lib/store';
 import type { SandboxStatus } from '@/lib/types';
 import { CodeViewer } from './CodeViewer';
 import { LogoMark } from './Logo';
+import { ShareButton } from './ShareButton';
 import { TerminalView } from './TerminalView';
 
 const TABS: readonly { id: StudioTab; label: string; icon: typeof Code2 }[] = [
@@ -36,6 +38,9 @@ export function PreviewPanel() {
   const sandbox = useStudioStore((state) => state.sandbox);
   const isStreaming = useStudioStore((state) => state.isStreaming);
   const reloadPreview = useStudioStore((state) => state.reloadPreview);
+  const shareId = useStudioStore((state) => state.shareId);
+  const setShareId = useStudioStore((state) => state.setShareId);
+  const canShare = useAccountStore((state) => state.account?.mode === 'login');
   const [aspect, setAspect] = useState<'desktop' | 'mobile'>('desktop');
   const frame = useRef<HTMLIFrameElement>(null);
   const stage = useRef<HTMLDivElement>(null);
@@ -101,6 +106,9 @@ export function PreviewPanel() {
                 </a>
               )}
             </>
+          )}
+          {canShare && sandbox && (
+            <ShareButton key={sandbox.id} gameId={sandbox.id} shareId={shareId} onChange={setShareId} disabled={!isReady || isStreaming} />
           )}
           <ExportButton sandboxId={sandbox?.id} disabled={!isReady || isStreaming} />
         </div>

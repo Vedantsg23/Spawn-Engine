@@ -3,6 +3,7 @@
 import { AnimatePresence, motion } from 'framer-motion';
 import { ArrowUp, ChevronRight, CircleAlert, FilePen, FileSearch, LoaderCircle, Plus, RotateCcw, Square, SquareTerminal } from 'lucide-react';
 import { memo, useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useAccountStore } from '@/lib/account';
 import { newGame, resetSandbox, sendPrompt, stopRun } from '@/lib/studio-client';
 import { useStudioStore } from '@/lib/store';
 import type { ChatMessage, ToolCallEvent } from '@/lib/types';
@@ -14,6 +15,8 @@ import { RichText } from './RichText';
 export function ChatPanel() {
   const messages = useStudioStore((state) => state.messages);
   const isStreaming = useStudioStore((state) => state.isStreaming);
+  const isSaved = useAccountStore((state) => state.account?.mode === 'login');
+  const isOpening = useStudioStore((state) => state.sandbox === null && state.status === 'starting');
   const hasSandbox = useStudioStore((state) => state.sandbox !== null);
   const canJump = useStudioStore((state) => state.files.some((file) => file.path === 'src/game/main.ts' && /\bjump:/.test(file.content)));
   const followUps = [canJump ? 'Make the jump higher' : 'Slow it down', 'Speed it up', 'Give it a sunset sky'];
@@ -40,9 +43,10 @@ export function ChatPanel() {
         }}
         className="min-h-0 flex-1 space-y-5 overflow-y-auto overscroll-contain px-4 py-5"
       >
-        {messages.length === 0 && (
+        {isOpening && <p className="shimmer text-[14.5px]">Opening your game</p>}
+        {messages.length === 0 && !isOpening && (
           <p className="text-[14.5px] leading-relaxed text-soft">
-            This is a clean sandbox with the starter game. Describe the game you want, or ask for a change to this one.
+            Describe the game you want, or ask for a change to this one.
           </p>
         )}
         {messages.map((message, index) => (
@@ -64,14 +68,18 @@ export function ChatPanel() {
             ))}
           </div>
         )}
-        <Composer streaming={isStreaming} onSend={send} />
+        <Composer streaming={isStreaming} disabled={isOpening} onSend={send} />
         <div className="mt-2 flex items-center justify-between">
-          <ConfirmButton title="Delete this game and start a new one" confirmLabel="Discard this game?" onConfirm={newGame}>
+          <ConfirmButton
+            title={isSaved ? 'Start a new game. This one stays in My Games' : 'Delete this game and start a new one'}
+            confirmLabel={!isSaved ? 'Discard this game?' : isStreaming ? 'Stop this build?' : null}
+            onConfirm={newGame}
+          >
             <Plus className="size-4" aria-hidden="true" /> New Game
           </ConfirmButton>
           <ConfirmButton
-            title="Replace the sandbox with a clean one"
-            confirmLabel="Erase all files?"
+            title={isSaved ? 'Delete this game and its link, and start again from a clean sandbox' : 'Replace the sandbox with a clean one'}
+            confirmLabel={isSaved ? 'Delete this game?' : 'Erase all files?'}
             disabled={!hasSandbox}
             onConfirm={() => void resetSandbox()}
           >
@@ -83,10 +91,10 @@ export function ChatPanel() {
   );
 }
 
-function Composer({ streaming, onSend }: { streaming: boolean; onSend: (text: string) => void }) {
+function Composer({ streaming, disabled, onSend }: { streaming: boolean; disabled: boolean; onSend: (text: string) => void }) {
   const [text, setText] = useState('');
   const submit = (): void => {
-    if (streaming || text.trim() === '') return;
+    if (streaming || disabled || text.trim() === '') return;
     onSend(text.trim());
     setText('');
   };
@@ -131,7 +139,7 @@ function Composer({ streaming, onSend }: { streaming: boolean; onSend: (text: st
           type="submit"
           aria-label="Send"
           title="Send"
-          disabled={text.trim() === ''}
+          disabled={disabled || text.trim() === ''}
           className="grid size-9 shrink-0 place-items-center rounded-xl bg-accent text-obsidian transition-[filter] hover:brightness-110 disabled:cursor-not-allowed disabled:bg-white/[0.07] disabled:text-faint"
         >
           <ArrowUp className="size-4.5" aria-hidden="true" />

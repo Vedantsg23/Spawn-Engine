@@ -3,7 +3,8 @@ import { attachDatabasePool } from '@vercel/functions';
 import { Pool, type PoolClient } from 'pg';
 
 /**
- * `games` says whose sandbox is whose. `usage` has one row per build and per new game, and also
+ * `games` says whose sandbox is whose, and holds a copy of the game once something was built. Its `share_html`
+ * is what a share link plays. `usage` has one row per build and per new game, and also
  * tracks running builds, because on Vercel two requests can land on two different servers.
  */
 const SCHEMA = `
@@ -34,8 +35,19 @@ const SCHEMA = `
     sandbox_id text PRIMARY KEY,
     state text NOT NULL
   );
+  ALTER TABLE games
+    ADD COLUMN IF NOT EXISTS title text,
+    ADD COLUMN IF NOT EXISTS prompt text,
+    ADD COLUMN IF NOT EXISTS files text,
+    ADD COLUMN IF NOT EXISTS version integer NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS chat text,
+    ADD COLUMN IF NOT EXISTS playable boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    ADD COLUMN IF NOT EXISTS share_id text,
+    ADD COLUMN IF NOT EXISTS share_html bytea;
+  CREATE UNIQUE INDEX IF NOT EXISTS games_by_share ON games (share_id);
 `;
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 // Any two numbers, as long as nothing else in this database locks on them.
 const MIGRATION_LOCK = 730_001;
@@ -45,7 +57,9 @@ const shared = globalThis as typeof globalThis & { __spawnPool?: Pool };
 
 export function pool(): Pool {
   if (shared.__spawnPool) return shared.__spawnPool;
-  const created = new Pool({ connectionString: process.env.DATABASE_URL, max: 5, idleTimeoutMillis: 5000 });
+  // The strictest mode, which `pg` already uses for all of these. Naming it avoids a warning in every server's log.
+  const connectionString = process.env.DATABASE_URL?.replace(/([?&]sslmode=)(?:prefer|require|verify-ca)(?=&|$)/, '$1verify-full');
+  const created = new Pool({ connectionString, max: 5, idleTimeoutMillis: 5000 });
   created.on('error', (error) => console.warn('A database connection was lost', error));
   // Closes idle connections before Vercel pauses the server.
   if (process.env.VERCEL) attachDatabasePool(created);
@@ -80,20 +94,21 @@ export function withUsageLock<T>(work: (client: PoolClient) => Promise<T>): Prom
   return withLock(USAGE_LOCK, work);
 }
 
-/** Creates the tables on first use. `migrateAccounts` adds the ones that Better Auth needs. */
-export async function prepareDatabase(migrateAccounts: () => Promise<void>): Promise<void> {
+/** Creates or updates the tables on first use, and says if it did. `migrateAccounts` adds the ones that Better Auth needs. */
+export async function prepareDatabase(migrateAccounts: () => Promise<void>): Promise<boolean> {
   const readVersion = async (client: Pool | PoolClient): Promise<number> => {
     const [table] = await query("SELECT to_regclass('spawnengine_schema') IS NOT NULL AS ready", [], client);
     if (!table?.ready) return 0;
     const [row] = await query('SELECT max(version) AS version FROM spawnengine_schema', [], client);
     return Number(row?.version ?? 0);
   };
-  if ((await readVersion(pool())) >= SCHEMA_VERSION) return;
-  await withLock(MIGRATION_LOCK, async (client) => {
-    if ((await readVersion(client)) >= SCHEMA_VERSION) return;
+  if ((await readVersion(pool())) >= SCHEMA_VERSION) return false;
+  return withLock(MIGRATION_LOCK, async (client) => {
+    if ((await readVersion(client)) >= SCHEMA_VERSION) return false;
     await migrateAccounts();
     await client.query(SCHEMA);
     await client.query('CREATE TABLE IF NOT EXISTS spawnengine_schema (version integer PRIMARY KEY)');
     await client.query('INSERT INTO spawnengine_schema VALUES ($1)', [SCHEMA_VERSION]);
+    return true;
   });
 }

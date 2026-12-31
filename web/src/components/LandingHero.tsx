@@ -79,7 +79,8 @@ export function LandingHero() {
   const [leaving, setLeaving] = useState(false);
   const account = useAccountStore((state) => state.account);
   const [signInError, setSignInError] = useState<string | null>(null);
-  const notice = signInError ?? describeBlock(account);
+  const openError = useStudioStore((state) => state.openError);
+  const notice = signInError ?? openError ?? describeBlock(account);
   const needsSignIn = account?.mode === 'login' && account.user === null;
   const pulse = useRef(0);
   const gap = useRef<HTMLDivElement>(null);

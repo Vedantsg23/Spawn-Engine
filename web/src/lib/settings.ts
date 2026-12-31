@@ -29,7 +29,7 @@ export function getLimits() {
     newGamesPerUser: readLimit('DAILY_NEW_GAMES_PER_USER', 5),
     usdPerUser: readLimit('DAILY_AI_USD_PER_USER', 3),
     usdTotal: readLimit('DAILY_AI_USD_TOTAL', 10),
-    savedGamesPerUser: Math.max(1, readLimit('MAX_SAVED_GAMES_PER_USER', 3)),
+    savedGamesPerUser: Math.max(1, readLimit('MAX_SAVED_GAMES_PER_USER', 50)),
     buildsAtOnce: readLimit('MAX_BUILDS_AT_ONCE', 3),
   };
 }

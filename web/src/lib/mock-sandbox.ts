@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { getCache } from '@vercel/functions';
 import { build, type Plugin } from 'esbuild';
+import { loadSavedFiles, savedVersion } from './game-files';
 import { findTypeErrors } from './typecheck';
 import type { SandboxFile } from './types';
 
@@ -47,8 +48,15 @@ type StoredSandbox = Omit<MockSandbox, 'files'> & { files: [string, string][] };
 
 export async function getMockSandbox(id: string): Promise<MockSandbox | undefined> {
   const local = sandboxes.get(id);
-  if (!process.env.VERCEL) return local;
-  const stored = (await getCache().get(cacheKey(id))) as StoredSandbox | null | undefined;
+  const stored = process.env.VERCEL ? ((await getCache().get(cacheKey(id))) as StoredSandbox | null | undefined) : null;
+  const newest = Math.max(local?.version ?? 0, stored?.version ?? 0);
+  // The cache forgets games and differs between regions, so the copy in the database can be newer.
+  const saved = savedVersion(id) > newest || (!local && !stored) ? await loadSavedFiles(id) : null;
+  if (saved && saved.version > newest) {
+    const sandbox: MockSandbox = { id, files: saved.files, log: '[mock] opened the saved game\n', version: saved.version };
+    remember(sandbox);
+    return sandbox;
+  }
   if (!stored || (local && local.version >= stored.version)) return local;
   const sandbox: MockSandbox = { ...stored, files: new Map(stored.files) };
   remember(sandbox);
@@ -126,7 +134,7 @@ export interface MockBundle {
 const SCRIPT_TAG = /<script\b[^>]*\btype=["']module["'][^>]*\bsrc=["']([^"']+)["'][^>]*>\s*<\/script>/i;
 
 /** Compiles the game in memory into a single HTML page that needs no server. */
-export async function bundleMockSandbox(sandbox: MockSandbox): Promise<MockBundle> {
+export async function bundleMockSandbox(sandbox: Pick<MockSandbox, 'files'>): Promise<MockBundle> {
   const index = sandbox.files.get('index.html') ?? '';
   const entry = SCRIPT_TAG.exec(index)?.[1];
   if (!entry) return { ok: false, html: '', errors: ['index.html has no <script type="module" src="..."> entry.'] };

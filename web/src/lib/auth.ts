@@ -63,7 +63,11 @@ const shared = globalThis as typeof globalThis & { __spawnAuth?: Promise<ReturnT
 export function getAuth(): Promise<ReturnType<typeof createAuth>> {
   shared.__spawnAuth ??= (async () => {
     const auth = createAuth();
-    await prepareDatabase(async () => (await getMigrations(auth.options)).runMigrations());
+    const updated = await prepareDatabase(async () => (await getMigrations(auth.options)).runMigrations());
+    if (updated) {
+      const { rescueGames } = await import('./saved-games');
+      await rescueGames().catch((error: unknown) => console.warn('Could not save the games from before the update', error));
+    }
     return auth;
   })().catch((error: unknown) => {
     shared.__spawnAuth = undefined;

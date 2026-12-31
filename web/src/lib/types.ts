@@ -35,6 +35,9 @@ export interface ChatMessage {
   error?: string;
 }
 
+/** A chat message as it is saved. The browser gives it an id when it is shown again. */
+export type SavedMessage = Omit<ChatMessage, 'id'>;
+
 export type SandboxMode = 'mock' | 'daytona';
 export type AgentProvider = 'anthropic' | 'openai' | 'gemini' | 'demo';
 
@@ -51,6 +54,27 @@ export interface SandboxSession {
 export interface SandboxFile {
   path: string;
   content: string;
+}
+
+/** One entry of My Games. */
+export interface SavedGame {
+  id: string;
+  title: string;
+  prompt: string;
+  updatedAt: string;
+  /** False until a build has finished with a working game. */
+  playable: boolean;
+  /** Set while the game has a public link, which is /play/<shareId>. */
+  shareId: string | null;
+}
+
+/** What POST /api/games/<id> returns, to carry on with a saved game. */
+export interface OpenedGame {
+  sandbox: SandboxSession;
+  files: SandboxFile[];
+  messages: SavedMessage[];
+  playable: boolean;
+  shareId: string | null;
 }
 
 export interface HistoryTurn {

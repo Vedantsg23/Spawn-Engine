@@ -36,6 +36,11 @@ const config: NextConfig = {
           { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
         ],
       },
+      {
+        // The game itself is an about:srcdoc frame, and may not turn into another website.
+        source: '/play/:path*',
+        headers: [{ key: 'Content-Security-Policy', value: "frame-ancestors 'self'; frame-src about:" }],
+      },
     ]),
   poweredByHeader: false,
   // Native binaries and Node-only code that should not be bundled.

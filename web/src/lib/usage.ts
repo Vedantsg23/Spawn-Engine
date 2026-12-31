@@ -4,6 +4,7 @@ import { AccessError, type Player } from './auth';
 import { clearConversation } from './conversations';
 import { createSandbox, deleteSandbox, SandboxNotFoundError } from './daytona';
 import { query, withUsageLock } from './database';
+import { noteSavedVersion } from './game-files';
 import { getLimits, getPartSeconds } from './settings';
 import type { SandboxMode, UsageSummary } from './types';
 
@@ -32,6 +33,7 @@ const TODAY = "(now() AT TIME ZONE 'UTC')::date";
 /** The browser asks for the next part at once, so a pause this long means the tab is gone. */
 const PAUSE_SECONDS = 60;
 const MAX_PARTS = 8;
+const EMPTY_GAMES_KEPT = 3;
 const BUSY = 'This game is already being built. Wait for it to finish.';
 const NOT_PAUSED = 'This build cannot be continued. Send your message again.';
 
@@ -172,16 +174,21 @@ function continueLocalBuild(sandboxId: string): Build {
 /** Sandbox ids come from the browser, so check whose game it is. Someone else's looks like a missing one. */
 export async function requireGame(player: Player, sandboxId: string): Promise<void> {
   if (!player.limited) return;
-  const rows = await query('SELECT 1 FROM games WHERE sandbox_id = $1 AND user_id = $2', [sandboxId, player.id]);
-  if (rows.length === 0) throw new SandboxNotFoundError(sandboxId);
+  const [row] = await query('SELECT version FROM games WHERE sandbox_id = $1 AND user_id = $2', [sandboxId, player.id]);
+  if (!row) throw new SandboxNotFoundError(sandboxId);
+  noteSavedVersion(sandboxId, Number(row.version));
 }
 
-/** Creates a sandbox that belongs to this player, and retires their oldest ones. */
+/** Creates a sandbox that belongs to this player. Saved games are never deleted to make room. */
 export async function createGame(player: Player): Promise<{ id: string; mode: SandboxMode }> {
   if (!player.limited) return createSandbox();
   const { newGamesPerUser, savedGamesPerUser } = getLimits();
   // Counted before the slow part, so that many requests at once cannot slip past the limit.
   const usageId = await withUsageLock(async (client) => {
+    const [saved] = await query('SELECT count(*) AS n FROM games WHERE user_id = $1 AND files IS NOT NULL', [player.id], client);
+    if (Number(saved?.n) >= savedGamesPerUser) {
+      throw new AccessError(429, `You have ${Number(saved?.n)} saved games, which is as many as this studio keeps. Delete one in My Games first.`);
+    }
     if ((await count(player.id, 'game', client)) + 1 > newGamesPerUser) {
       throw limitReached(`You have started all ${Math.floor(newGamesPerUser)} of your new games for today.`);
     }
@@ -191,7 +198,7 @@ export async function createGame(player: Player): Promise<{ id: string; mode: Sa
   try {
     const sandbox = await createSandbox();
     await query('INSERT INTO games (sandbox_id, user_id) VALUES ($1, $2)', [sandbox.id, player.id]);
-    await retireOldGames(player, savedGamesPerUser);
+    await deleteEmptyGames(player);
     return sandbox;
   } catch (error) {
     await query('DELETE FROM usage WHERE id = $1', [usageId]);
@@ -208,11 +215,12 @@ export async function deleteGame(player: Player, sandboxId: string): Promise<voi
   if (player.limited) await query('DELETE FROM games WHERE sandbox_id = $1', [sandboxId]);
 }
 
-async function retireOldGames(player: Player, keep: number): Promise<void> {
+/** Clears away sandboxes in which nothing was ever built. The newest may still be about to start. */
+async function deleteEmptyGames(player: Player): Promise<void> {
   const rows = await query(
-    `SELECT sandbox_id FROM (SELECT sandbox_id FROM games WHERE user_id = $1 ORDER BY created_at DESC OFFSET $2) AS old
+    `SELECT sandbox_id FROM (SELECT sandbox_id FROM games WHERE user_id = $1 AND files IS NULL ORDER BY created_at DESC OFFSET $2) AS old
      WHERE sandbox_id NOT IN (SELECT sandbox_id FROM usage WHERE running_until > now() AND sandbox_id IS NOT NULL)`,
-    [player.id, Math.floor(keep)],
+    [player.id, EMPTY_GAMES_KEPT],
   );
   for (const row of rows) {
     const id = String(row.sandbox_id);

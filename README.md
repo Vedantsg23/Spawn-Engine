@@ -27,6 +27,8 @@ Type an idea in chat. Each game gets its own sandbox, where an agent writes Type
 - **Crash to fix in one click.** Runtime errors in the preview show up in the studio, with a button that sends them to the agent.
 - **Works with no keys.** Mock Mode runs entirely on your machine, with five playable games and a demo agent.
 - **Safe to share.** GitHub sign-in, an invite list and daily spending limits protect your API keys once it is online.
+- **My Games.** With sign-in on, every game is saved with its chat, so you can close the tab and carry on later.
+- **Share links.** Turn on a public link and anyone can play, without an account and without access to your studio.
 - **Yours to keep.** Export any game as a zip that runs with `npm install && npm run dev`.
 
 ## Architecture
@@ -91,7 +93,7 @@ You can add only an AI key and stay in Mock Mode. The agent then writes real gam
 3. Set `GEMINI_API_KEY`, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. Without a Daytona key, AI games still work in Mock Mode.
 4. Restart `npm run dev`. The badge in the top right corner should say "Daytona sandbox" once a build starts.
 
-Sandboxes stop after 30 idle minutes and are deleted a day after that. New Game and Reset Sandbox delete them right away.
+Sandboxes stop after 30 idle minutes and are deleted a day after that. Reset Sandbox deletes them right away. With sign-in on, the game's files stay in My Games: once its sandbox is gone, a saved game opens in the browser instead, where only `three` can be imported.
 
 ## Environment variables
 
@@ -112,10 +114,10 @@ All of them are optional. They go in `web/.env.local`.
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | | GitHub OAuth app for sign-in |
 | `BETTER_AUTH_SECRET` | | Random text of 32 characters or more that protects sessions |
 | `ALLOWED_GITHUB_USERS` | Nobody | GitHub usernames that may build, separated by commas. `*` lets everyone in |
-| `DATABASE_URL` | | Postgres address for accounts, usage and chat history. Needed only with login |
+| `DATABASE_URL` | | Postgres address for accounts, usage, saved games and chat history. Needed only with login |
 | `DAILY_BUILDS_PER_USER` | `10` | Prompts one person can send per day |
 | `DAILY_NEW_GAMES_PER_USER` | `5` | New sandboxes one person can start per day |
-| `MAX_SAVED_GAMES_PER_USER` | `3` | Sandboxes kept per person. A new game deletes their oldest one |
+| `MAX_SAVED_GAMES_PER_USER` | `50` | Games kept per person. When they are used up, one has to be deleted before a new one can start |
 | `DAILY_AI_USD_PER_USER` | `3` | AI spending per person per day, in dollars |
 | `DAILY_AI_USD_TOTAL` | `10` | AI spending per day for everyone together |
 | `MAX_BUILDS_AT_ONCE` | `3` | Builds that can run at the same time |
@@ -164,14 +166,14 @@ The studio decides by itself how much protection it needs:
 1. Import this repository in [Vercel](https://vercel.com/new) with `web` as the root directory. Deployed like this, with no keys, it is an open demo in Mock Mode.
 2. In the project's **Storage** tab, create a **Neon** Postgres database and connect it to Production only. Vercel adds `DATABASE_URL` for you.
 3. Create a [GitHub OAuth app](https://github.com/settings/applications/new). The callback URL is `https://YOUR-ADDRESS/api/auth/callback/github`.
-4. In **Settings, Environment Variables**, add these for Production only: `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `BETTER_AUTH_SECRET`, `ALLOWED_GITHUB_USERS`, and one AI key, such as `GEMINI_API_KEY`. For real sandboxes, also add `DAYTONA_API_KEY` and `USE_MOCK_SANDBOX=false`. Without them, AI games run in the browser and are kept for up to a day.
+4. In **Settings, Environment Variables**, add these for Production only: `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `BETTER_AUTH_SECRET`, `ALLOWED_GITHUB_USERS`, and one AI key, such as `GEMINI_API_KEY`. For real sandboxes, also add `DAYTONA_API_KEY` and `USE_MOCK_SANDBOX=false`. Without them, AI games run in the browser.
    When you create the Daytona key, keep "Also allow this key on Daytona v0" on. The app uses that version of its API.
 5. Redeploy. The tables are created at the first visit.
 6. Set monthly spending limits at [Anthropic](https://platform.claude.com/spending/spend-limits) and Daytona too. They still hold if something here goes wrong.
 
 With your own domain, set `APP_URL` to it and change the callback URL to match.
 
-Vercel's free plan ends every request after 5 minutes, so a long build runs in up to 8 parts. The server saves its place in Postgres and the open browser tab asks for the next part. If the tab closes, the build stops and the files so far are kept.
+Vercel's free plan ends every request after 5 minutes, so a long build runs in up to 8 parts. The server saves its place in Postgres and the open browser tab asks for the next part. If the tab closes, the build stops and the files so far are kept in My Games.
 
 ### On another host
 
@@ -181,15 +183,19 @@ Vercel's free plan ends every request after 5 minutes, so a long build runs in u
 
 | | |
 | --- | --- |
-| Accounts, game owners, usage and what the agent remembers | Postgres |
-| Real games | Daytona sandboxes |
-| Mock Mode games | The server's memory, and on Vercel its shared cache for up to a day. They can disappear sooner |
+| Accounts, usage and what the agent remembers | Postgres |
+| Saved games: files, chat and the page behind a share link | Postgres, with sign-in only. Saved after every build |
+| Running games | Daytona sandboxes. In Mock Mode the server's memory, and on Vercel also its cache for up to a day |
+
+### What a share link gives away
+
+`/play/<id>` shows the game's name and runs a compiled copy of its latest working version. The link has a random id and is left out of search engines. The game runs in a frame without access to the site, its cookies or the network, and visitors cannot build, change the game, or see its chat, files or owner. As on any web page, a visitor can read the compiled code. Turning a link off is final: sharing again makes a new one. Games that import packages other than `three` cannot be shared.
 
 ### How the limits count
 
-Each AI response is charged at the provider's list price. An answer is cut off when it reaches the budget, and a stopped one is charged at a high estimate. The size of the prompt is only known afterwards, so a day can end slightly over budget. Daytona time is not priced here. It is held down by the new game and saved game limits, and idle sandboxes stop after 30 minutes.
+Each AI response is charged at the provider's list price. An answer is cut off when it reaches the budget, and a stopped one is charged at a high estimate. The size of the prompt is only known afterwards, so a day can end slightly over budget. Daytona time is not priced here. It is held down by the new game limit, and idle sandboxes stop after 30 minutes.
 
-`npm run build && npm test` checks sign-in, ownership and every limit against fake GitHub, Anthropic, OpenAI and Gemini servers. It needs `TEST_DATABASE_URL`, a Postgres server where it may create and drop databases.
+`npm run build && npm test` checks sign-in, ownership, saved games, share links and every limit against fake GitHub, Anthropic, OpenAI and Gemini servers. It needs `TEST_DATABASE_URL`, a Postgres server where it may create and drop databases.
 
 ## Design
 

@@ -4,7 +4,8 @@ import { useEffect, useState, type ReactNode } from 'react';
 
 interface ConfirmButtonProps {
   children: ReactNode;
-  confirmLabel: string;
+  /** Null when nothing gets lost, so one click is enough. */
+  confirmLabel: string | null;
   title: string;
   disabled?: boolean;
   onConfirm: () => void;
@@ -25,7 +26,7 @@ export function ConfirmButton({ children, confirmLabel, title, disabled, onConfi
       disabled={disabled}
       onBlur={() => setArmed(false)}
       onClick={() => {
-        if (!armed) return setArmed(true);
+        if (!armed && confirmLabel !== null) return setArmed(true);
         setArmed(false);
         onConfirm();
       }}

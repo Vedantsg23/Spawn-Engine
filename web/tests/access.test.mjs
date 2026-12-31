@@ -167,7 +167,7 @@ const fakeModels = createServer(async (request, response) => {
   send({ type: 'content_block_stop', index: 0 });
   if (usesTool) {
     send({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: `tool_${modelCalls}`, name: 'write_file', input: {} } });
-    send({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: JSON.stringify(GAME) } });
+    send({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: JSON.stringify(prompt.includes('NAMED') ? { ...GAME, content: NAMED } : GAME) } });
     send({ type: 'content_block_stop', index: 1 });
   }
   send({ type: 'message_delta', delta: { stop_reason: usesTool ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { output_tokens: prompt.includes('PRICEY') ? 100_000 : 100 } });
@@ -233,11 +233,15 @@ const ROUTES = [
   ['GET', '/api/sandbox/files?sandboxId=mock-1'],
   ['GET', '/api/sandbox/export?sandboxId=mock-1'],
   ['GET', '/api/sandbox/mock-bundle?sandboxId=mock-1'],
+  ['GET', '/api/games'],
+  ['POST', '/api/games/mock-1'],
+  ['PATCH', '/api/games/mock-1'],
+  ['DELETE', '/api/games/mock-1'],
 ];
 
 async function assertAllRefuse(base, status) {
   for (const [method, url] of ROUTES) {
-    const body = method === 'POST' ? JSON.stringify({ sandboxId: 'mock-1', prompt: 'a game' }) : undefined;
+    const body = method === 'POST' || method === 'PATCH' ? JSON.stringify({ sandboxId: 'mock-1', prompt: 'a game' }) : undefined;
     assert.equal((await fetch(base + url, { method, body })).status, status, `${method} ${url}`);
   }
 }
@@ -312,15 +316,16 @@ test('with login on, access and ownership are enforced', async () => {
 test('daily limits stop builds, new games and AI spending', async () => {
   const base = await startApp({
     ...ai, ...LOGIN, ALLOWED_GITHUB_USERS: '*',
-    DAILY_BUILDS_PER_USER: '3', DAILY_NEW_GAMES_PER_USER: '4', MAX_SAVED_GAMES_PER_USER: '2', DAILY_AI_USD_PER_USER: '1.9', DAILY_AI_USD_TOTAL: '5',
+    DAILY_BUILDS_PER_USER: '3', DAILY_NEW_GAMES_PER_USER: '4', DAILY_AI_USD_PER_USER: '1.9', DAILY_AI_USD_TOTAL: '5',
   });
 
   const cat = await signIn(base, 'cat');
   const games = [];
   for (let index = 0; index < 4; index += 1) games.push((await cat.newGame()).body.id);
   assert.equal((await cat.newGame()).status, 429);
+  assert.equal((await cat.post('/api/sandbox/reset', { sandboxId: games[3] })).status, 429, 'a refused reset keeps the game, as checked below');
   const seen = await Promise.all(games.map(async (id) => (await cat.call(`/api/sandbox/files?sandboxId=${id}`)).status));
-  assert.deepEqual(seen, [404, 404, 200, 200], 'only the two newest games are kept');
+  assert.deepEqual(seen, [404, 200, 200, 200], 'an old sandbox in which nothing was built is cleared away');
 
   await cat.build(games[3], 'FAIL');
   assert.equal((await cat.me()).usage.buildsLeft, 3, 'a build that failed for free is not counted');
@@ -475,6 +480,128 @@ test('a long build carries on in parts and counts once', async () => {
   assert.equal(modelCalls - before, 5, 'no finished step is repeated');
   assert.equal((await jan.me()).usage.buildsLeft, 9);
   assert.match(await next(), /cannot be continued/);
+});
+
+const NAMED = "export {};\nconst over = { title: 'Game over' };\nconst start = { title: 'Sunset Apex' };\ndocument.title = start.title;";
+
+test('games are saved, and only their owner can open, rename or delete them', async () => {
+  const settings = { ...ai, ...LOGIN, ALLOWED_GITHUB_USERS: '*', DATABASE_URL: await freshDatabase(), MAX_SAVED_GAMES_PER_USER: '2' };
+  const first = await startApp(settings);
+  const pam = await signIn(first, 'pam');
+  const list = async (who) => (await (await who.call('/api/games')).json()).games;
+  const { body: game } = await pam.newGame();
+  assert.deepEqual(await list(pam), [], 'an empty sandbox is not a game yet');
+  await pam.build(game.id, 'NAMED sunset racing');
+  await pam.build(game.id, 'FAIL');
+  const [saved] = await list(pam);
+  assert.deepEqual([saved.id, saved.title, saved.prompt, saved.playable], [game.id, 'Sunset Apex', 'NAMED sunset racing', true]);
+
+  // Another server has never seen this game, as after a restart.
+  const second = await startApp(settings);
+  const later = await signIn(second, 'pam');
+  const opened = await (await later.post(`/api/games/${game.id}`, {})).json();
+  assert.equal(opened.files.find((file) => file.path === GAME.path).content, NAMED);
+  assert.deepEqual(opened.messages.map((message) => message.role), ['user', 'assistant', 'user', 'assistant']);
+  assert.ok(opened.messages[1].parts.some((part) => part.call?.status === 'done' && part.call.path === GAME.path));
+  assert.ok(opened.messages[3].error);
+  assert.match(opened.sandbox.previewUrl, /^\/preview-mock/);
+  assert.equal((await (await later.call(`/api/sandbox/mock-bundle?sandboxId=${game.id}`)).json()).ok, true);
+  // It can be changed there, and the first server then uses the newer files.
+  await later.build(game.id);
+  const { files } = await (await pam.call(`/api/sandbox/files?sandboxId=${game.id}`)).json();
+  assert.equal(files.find((file) => file.path === GAME.path).content, GAME.content);
+
+  const quinn = await signIn(first, 'quinn');
+  assert.deepEqual(await list(quinn), []);
+  for (const [method, body] of [['POST', {}], ['PATCH', { title: 'Mine' }], ['PATCH', { shared: true }], ['DELETE', {}]]) {
+    assert.equal((await quinn.call(`/api/games/${game.id}`, { method, body: JSON.stringify(body) })).status, 404, method);
+  }
+  await pam.call(`/api/games/${game.id}`, { method: 'PATCH', body: JSON.stringify({ title: '  My   racer ' }) });
+  await pam.build(game.id, 'NAMED again');
+  assert.equal((await list(pam))[0].title, 'My racer', 'a build does not undo a rename');
+
+  const { body: other } = await pam.newGame();
+  await pam.build(other.id);
+  const full = await pam.newGame();
+  assert.equal(full.status, 429);
+  assert.match(full.body.error, /Delete one in My Games/);
+  assert.equal((await pam.call(`/api/games/${other.id}`, { method: 'DELETE' })).status, 200);
+  assert.deepEqual((await list(pam)).map((item) => item.id), [game.id]);
+  assert.equal((await pam.newGame()).status, 201);
+});
+
+test('a share link lets anyone play, and do nothing else', async () => {
+  const base = await startApp({ ...ai, ...LOGIN, ALLOWED_GITHUB_USERS: '*' });
+  const rae = await signIn(base, 'rae');
+  const { body: game } = await rae.newGame();
+  const share = async (shared) => {
+    const response = await rae.call(`/api/games/${game.id}`, { method: 'PATCH', body: JSON.stringify({ shared }) });
+    return { status: response.status, ...(await response.json()) };
+  };
+  assert.equal((await share(true)).status, 409, 'nothing to share yet');
+  await rae.build(game.id, 'NAMED sunset racing');
+  const { shareId } = await share(true);
+  assert.match(shareId, /^[\w-]{16}$/);
+  assert.equal((await share(true)).shareId, shareId, 'asking twice gives the same link');
+
+  // A visitor without an account.
+  const calls = modelCalls;
+  const play = () => fetch(`${base}/api/play/${shareId}`);
+  const answer = await (await play()).json();
+  assert.deepEqual(Object.keys(answer), ['html']);
+  assert.match(answer.html, /^<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'/);
+  const page = await fetch(`${base}/play/${shareId}`);
+  assert.equal(page.status, 200);
+  assert.match(page.headers.get('content-security-policy'), /frame-src about:/);
+  const shown = await page.text();
+  assert.match(shown, /Sunset Apex/);
+  for (const secret of [game.id, 'NAMED sunset', 'rae']) assert.ok(!(shown + answer.html).includes(secret), secret);
+  await assertAllRefuse(base, 401);
+  for (const id of [game.id, shareId]) {
+    assert.equal((await fetch(`${base}/api/sandbox/files?sandboxId=${id}`)).status, 401);
+    assert.equal((await fetch(`${base}/api/chat`, { method: 'POST', body: JSON.stringify({ sandboxId: id, prompt: 'change it' }) })).status, 401);
+  }
+  // The link is no key for someone who is signed in either.
+  const sam = await signIn(base, 'sam');
+  assert.equal((await sam.call(`/api/sandbox/files?sandboxId=${shareId}`)).status, 404);
+  assert.equal(modelCalls, calls);
+
+  // The link follows the game, but a failed build does not touch it.
+  await rae.build(game.id, 'FAIL');
+  assert.equal((await (await play()).json()).html, answer.html);
+  await rae.build(game.id);
+  assert.notEqual((await (await play()).json()).html, answer.html);
+
+  assert.equal((await share(false)).shareId, null);
+  assert.equal((await play()).status, 404);
+  assert.equal((await fetch(`${base}/play/${shareId}`)).status, 404);
+  const fresh = (await share(true)).shareId;
+  assert.notEqual(fresh, shareId);
+  await rae.call(`/api/games/${game.id}`, { method: 'DELETE' });
+  assert.equal((await fetch(`${base}/api/play/${fresh}`)).status, 404);
+});
+
+test('an update of the database saves games from before My Games', async () => {
+  const settings = { GEMINI_API_KEY: 'test', GOOGLE_GEMINI_BASE_URL: ai.ANTHROPIC_BASE_URL, ...LOGIN, ALLOWED_GITHUB_USERS: '*', DATABASE_URL: await freshDatabase() };
+  const tom = await signIn(await startApp(settings), 'tom');
+  const { body: game } = await tom.newGame();
+  await tom.build(game.id, 'a racing game');
+  const { body: empty } = await tom.newGame();
+  // Back to how the first version of the tables looked.
+  const db = new pg.Client({ connectionString: settings.DATABASE_URL });
+  await db.connect();
+  await db.query(`ALTER TABLE games DROP COLUMN title, DROP COLUMN prompt, DROP COLUMN files, DROP COLUMN version, DROP COLUMN chat,
+    DROP COLUMN playable, DROP COLUMN updated_at, DROP COLUMN share_id, DROP COLUMN share_html; DELETE FROM spawnengine_schema WHERE version > 1`);
+
+  const again = await startApp(settings);
+  const { rows } = await db.query('SELECT sandbox_id, files IS NOT NULL AS saved FROM games ORDER BY created_at');
+  await db.end();
+  assert.deepEqual(rows, [{ sandbox_id: game.id, saved: true }, { sandbox_id: empty.id, saved: false }]);
+  const back = await signIn(again, 'tom');
+  const opened = await (await back.post(`/api/games/${game.id}`, {})).json();
+  assert.equal(opened.files.find((file) => file.path === GAME.path).content, GAME.content);
+  assert.ok(opened.files.length > 5, 'the engine is there too');
+  assert.deepEqual(opened.messages.map((message) => message.parts[0].text), ['a racing game', 'All done']);
 });
 
 test('limits hold across several servers', async () => {
