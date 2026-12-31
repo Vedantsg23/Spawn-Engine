@@ -2,17 +2,19 @@ import 'server-only';
 import { DaytonaAuthenticationError, DaytonaError } from '@daytonaio/sdk';
 import { NextResponse } from 'next/server';
 import { AgentError } from './agent';
+import { AccessError } from './auth';
 import { SandboxNotFoundError } from './daytona';
 
 /** Text that is safe and useful to show to the person. */
 export function describeError(error: unknown): string {
-  if (error instanceof AgentError || error instanceof SandboxNotFoundError) return error.message;
+  if (error instanceof AgentError || error instanceof AccessError || error instanceof SandboxNotFoundError) return error.message;
   if (error instanceof DaytonaAuthenticationError) return 'Daytona rejected the API key. Check DAYTONA_API_KEY.';
   if (error instanceof DaytonaError) return `Daytona error: ${error.message}`;
   return error instanceof Error ? error.message : 'Something went wrong.';
 }
 
 export function errorResponse(error: unknown): NextResponse {
+  if (error instanceof AccessError) return NextResponse.json({ error: error.message }, { status: error.status });
   console.error(error);
   return NextResponse.json({ error: describeError(error) }, { status: error instanceof SandboxNotFoundError ? 404 : 500 });
 }

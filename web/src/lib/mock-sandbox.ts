@@ -1,6 +1,7 @@
 import 'server-only';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { getCache } from '@vercel/functions';
 import { build, type Plugin } from 'esbuild';
 import type { SandboxFile } from './types';
 
@@ -8,6 +9,8 @@ export interface MockSandbox {
   id: string;
   files: Map<string, string>;
   log: string;
+  /** Goes up with every save, so the newest copy can be told apart. */
+  version: number;
 }
 
 export interface CommandResult {
@@ -23,21 +26,44 @@ const shared = globalThis as typeof globalThis & { __spawnMockSandboxes?: Map<st
 const sandboxes = (shared.__spawnMockSandboxes ??= new Map());
 
 export function createMockSandbox(): MockSandbox {
-  const sandbox: MockSandbox = { id: `mock-${randomUUID().slice(0, 12)}`, files: new Map(), log: '' };
+  const sandbox: MockSandbox = { id: `mock-${randomUUID().slice(0, 12)}`, files: new Map(), log: '', version: 0 };
+  remember(sandbox);
+  return sandbox;
+}
+
+function remember(sandbox: MockSandbox): void {
   sandboxes.set(sandbox.id, sandbox);
   for (const id of sandboxes.keys()) {
     if (sandboxes.size <= MAX_SANDBOXES) break;
     sandboxes.delete(id);
   }
+}
+
+// On Vercel the next request can reach a different server, so games are also put in its shared cache.
+const CACHE_SECONDS = 24 * 60 * 60;
+const cacheKey = (id: string): string => `mock-sandbox:${id}`;
+type StoredSandbox = Omit<MockSandbox, 'files'> & { files: [string, string][] };
+
+export async function getMockSandbox(id: string): Promise<MockSandbox | undefined> {
+  const local = sandboxes.get(id);
+  if (!process.env.VERCEL) return local;
+  const stored = (await getCache().get(cacheKey(id))) as StoredSandbox | null | undefined;
+  if (!stored || (local && local.version >= stored.version)) return local;
+  const sandbox: MockSandbox = { ...stored, files: new Map(stored.files) };
+  remember(sandbox);
   return sandbox;
 }
 
-export function getMockSandbox(id: string): MockSandbox | undefined {
-  return sandboxes.get(id);
+/** Call after changing a sandbox. */
+export async function saveMockSandbox(sandbox: MockSandbox): Promise<void> {
+  sandbox.version += 1;
+  if (!process.env.VERCEL) return;
+  await getCache().set(cacheKey(sandbox.id), { ...sandbox, files: [...sandbox.files] } satisfies StoredSandbox, { ttl: CACHE_SECONDS });
 }
 
-export function deleteMockSandbox(id: string): void {
+export async function deleteMockSandbox(id: string): Promise<void> {
   sandboxes.delete(id);
+  if (process.env.VERCEL) await getCache().delete(cacheKey(id));
 }
 
 export function appendMockLog(sandbox: MockSandbox, line: string): void {

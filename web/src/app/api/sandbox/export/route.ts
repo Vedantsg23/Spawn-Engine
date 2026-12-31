@@ -1,7 +1,9 @@
 import JSZip from 'jszip';
 import { type NextRequest, type NextResponse } from 'next/server';
+import { requirePlayer } from '@/lib/auth';
 import { listSandboxFiles } from '@/lib/daytona';
 import { badRequest, errorResponse } from '@/lib/http';
+import { requireGame } from '@/lib/usage';
 
 export const maxDuration = 60;
 
@@ -25,6 +27,7 @@ export async function GET(request: NextRequest): Promise<Response | NextResponse
   const sandboxId = request.nextUrl.searchParams.get('sandboxId');
   if (!sandboxId) return badRequest('sandboxId is required.');
   try {
+    await requireGame(await requirePlayer(request), sandboxId);
     const files = await listSandboxFiles(sandboxId);
     if (files.length === 0) return badRequest('This sandbox has no files yet.');
     const zip = new JSZip();

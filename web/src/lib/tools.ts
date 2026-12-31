@@ -82,14 +82,15 @@ export async function executeTool(
   name: string,
   input: unknown,
   emit: EmitEvent,
+  secondsLeft = Infinity,
 ): Promise<ToolOutcome> {
   emit({ type: 'tool_call', call: describeToolCall(id, name, input) });
-  const outcome = await attempt(sandboxId, name, input, emit);
+  const outcome = await attempt(sandboxId, name, input, emit, secondsLeft);
   emit({ type: 'tool_result', id, ok: outcome.ok, output: outcome.output });
   return outcome;
 }
 
-async function attempt(sandboxId: string, name: string, input: unknown, emit: EmitEvent): Promise<ToolOutcome> {
+async function attempt(sandboxId: string, name: string, input: unknown, emit: EmitEvent, secondsLeft: number): Promise<ToolOutcome> {
   // Inputs come straight from a model, so check them before use.
   const missing = TOOLS.find((tool) => tool.name === name)?.parameters.required.filter(
     (key) => readString(input, key) === undefined,
@@ -110,7 +111,7 @@ async function attempt(sandboxId: string, name: string, input: unknown, emit: Em
       case 'read_file':
         return { ok: true, output: await readSandboxFile(sandboxId, path) };
       default: {
-        const { exitCode, output } = await runSandboxCommand(sandboxId, readString(input, 'command') ?? '');
+        const { exitCode, output } = await runSandboxCommand(sandboxId, readString(input, 'command') ?? '', secondsLeft);
         return { ok: exitCode === 0, output: `Exit code ${exitCode}\n${output || '(no output)'}` };
       }
     }

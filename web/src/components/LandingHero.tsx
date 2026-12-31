@@ -5,8 +5,10 @@ import { ArrowUp, CornerDownLeft } from 'lucide-react';
 import dynamic from 'next/dynamic';
 import Image from 'next/image';
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { describeBlock, refreshAccount, signIn, takeSavedPrompt, useAccountStore } from '@/lib/account';
 import { STARTERS, type Starter } from '@/lib/starters';
 import { useStudioStore } from '@/lib/store';
+import { AccountMenu } from './AccountMenu';
 import { Wordmark } from './Logo';
 
 const HeroDiorama = dynamic(() => import('./HeroDiorama'), { ssr: false });
@@ -60,17 +62,38 @@ function useTypedIdea(paused: boolean): string {
   return text;
 }
 
+function readTypedPrompt(): string {
+  if (typeof document === 'undefined') return '';
+  const box = document.getElementById('prompt');
+  return box instanceof HTMLTextAreaElement ? box.value : '';
+}
+
 export function LandingHero() {
   const start = useStudioStore((state) => state.start);
   const reducedMotion = useReducedMotion() ?? false;
   const [prompt, setPrompt] = useState('');
+  // Read before React takes over the page and empties the box, so text typed on a slow connection is kept.
+  const [typedEarly] = useState(readTypedPrompt);
   const [current, setCurrent] = useState(0);
   const [held, setHeld] = useState(false);
   const [leaving, setLeaving] = useState(false);
+  const account = useAccountStore((state) => state.account);
+  const [signInError, setSignInError] = useState<string | null>(null);
+  const notice = signInError ?? describeBlock(account);
+  const needsSignIn = account?.mode === 'login' && account.user === null;
   const pulse = useRef(0);
   const gap = useRef<HTMLDivElement>(null);
   const starter = STARTERS[current] ?? STARTERS[0]!;
   const idea = useTypedIdea(prompt !== '' || reducedMotion);
+
+  // Coming back from GitHub: put the prompt back, and say so if sign-in did not work.
+  useEffect(() => {
+    const saved = typedEarly || takeSavedPrompt();
+    if (saved) setPrompt(saved);
+    if (new URLSearchParams(window.location.search).get('signin') !== 'failed') return;
+    setSignInError('GitHub sign-in did not finish. Try again.');
+    window.history.replaceState(null, '', '/');
+  }, [typedEarly]);
 
   useEffect(() => {
     if (held || reducedMotion || leaving) return;
@@ -82,22 +105,33 @@ export function LandingHero() {
     document.documentElement.style.setProperty('--accent', starter.accent);
   }, [starter.accent]);
 
-  const launch = (text: string): void => {
+  const launch = async (text: string): Promise<void> => {
     const value = text.trim();
     if (!value || leaving) return;
     setLeaving(true);
+    setSignInError(null);
+    // Asks again only if the first answer has not arrived yet.
+    const current = account ?? (await refreshAccount());
+    if (current?.mode === 'login' && !current.user) {
+      await signIn(value).catch((error: unknown) => {
+        setSignInError(error instanceof Error ? error.message : String(error));
+        setLeaving(false);
+      });
+      return;
+    }
+    if (describeBlock(current)) return setLeaving(false);
     pulse.current = 6;
     setTimeout(() => start(value), reducedMotion ? 0 : 520);
   };
 
   const onSubmit = (event: FormEvent): void => {
     event.preventDefault();
-    launch(prompt);
+    void launch(prompt);
   };
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
-      launch(prompt);
+      void launch(prompt);
     }
   };
   const hold = (index: number): void => {
@@ -126,14 +160,17 @@ export function LandingHero() {
         transition={{ duration: 1, delay: 0.2 }}
       >
         <Wordmark />
-        <a
-          href="https://github.com/Vedantsg23/Spawn-Engine"
-          target="_blank"
-          rel="noreferrer"
-          className="rounded-lg bg-[#e9eef3] px-3.5 py-2 text-sm font-medium text-obsidian transition-colors hover:bg-white"
-        >
-          View source
-        </a>
+        <div className="flex items-center gap-3">
+          <AccountMenu />
+          <a
+            href="https://github.com/Vedantsg23/Spawn-Engine"
+            target="_blank"
+            rel="noreferrer"
+            className="rounded-lg bg-[#e9eef3] px-3.5 py-2 text-sm font-medium text-obsidian transition-colors hover:bg-white"
+          >
+            View source
+          </a>
+        </div>
       </motion.header>
 
       <motion.div
@@ -188,11 +225,16 @@ export function LandingHero() {
                 disabled={prompt.trim() === '' || leaving}
                 className="flex h-10 items-center gap-2 rounded-xl bg-accent pr-3 pl-4 text-[15px] font-semibold text-obsidian transition-[filter,opacity] hover:brightness-110 disabled:cursor-not-allowed disabled:bg-white/10 disabled:text-faint"
               >
-                Spawn game <ArrowUp className="size-4" aria-hidden="true" />
+                {needsSignIn ? 'Sign in to spawn' : 'Spawn game'} <ArrowUp className="size-4" aria-hidden="true" />
               </button>
             </div>
           </div>
         </motion.form>
+        {notice && (
+          <p role="alert" className="glass mt-3 max-w-[660px] rounded-xl px-4 py-2.5 text-center text-[14px] text-[#ffc2ca]">
+            {notice}
+          </p>
+        )}
 
         {/* Room for the central island, which the scene places in this gap. */}
         <div ref={gap} aria-hidden="true" className="min-h-[clamp(14rem,31vh,24rem)] flex-1" />
@@ -209,7 +251,7 @@ export function LandingHero() {
               onPick={() => {
                 hold(index);
                 setPrompt(item.prompt);
-                launch(item.prompt);
+                void launch(item.prompt);
               }}
             />
           ))}

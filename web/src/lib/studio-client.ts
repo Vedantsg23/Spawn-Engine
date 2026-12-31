@@ -1,3 +1,4 @@
+import { refreshAccount } from './account';
 import { useStudioStore } from './store';
 import type { AgentStreamEvent, ChatRequest, HistoryTurn, SandboxFile, SandboxSession } from './types';
 
@@ -82,6 +83,7 @@ function applyEvent(event: AgentStreamEvent): void {
       break;
     case 'error':
       throw new Error(event.message);
+    case 'continue':
     case 'done':
       break;
   }
@@ -119,14 +121,19 @@ export async function sendPrompt(prompt: string): Promise<void> {
       store().appendLog(`[studio] sandbox ${sandbox.id} is ready`);
       store().advanceStep('provision', 'done');
     }
-    const request: ChatRequest = { sandboxId: sandbox.id, prompt, history };
-    const response = await postJson('/api/chat', request, run.signal);
-    if (!response.body) throw new Error('The server sent an empty response.');
+    // A long build comes in parts, because hosts limit how long one request can take.
+    let request: ChatRequest | null = { sandboxId: sandbox.id, prompt, history };
     let finished = false;
-    for await (const event of readEvents(response.body)) {
-      if (run.signal.aborted) return;
-      applyEvent(event);
-      finished ||= event.type === 'done';
+    while (request) {
+      const response = await postJson('/api/chat', request, run.signal);
+      if (!response.body) throw new Error('The server sent an empty response.');
+      request = null;
+      for await (const event of readEvents(response.body)) {
+        if (run.signal.aborted) return;
+        applyEvent(event);
+        finished ||= event.type === 'done';
+        if (event.type === 'continue') request = { sandboxId: sandbox.id, continue: true };
+      }
     }
     if (!finished) throw new Error('The connection closed before the build finished. Send your message again to continue.');
   } catch (error) {
@@ -143,6 +150,7 @@ export async function sendPrompt(prompt: string): Promise<void> {
       activeRun = null;
       setStreaming(false);
     }
+    void refreshAccount();
   }
 }
 

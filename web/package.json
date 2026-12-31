@@ -4,19 +4,23 @@
   "version": "1.0.0",
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13"
   },
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
+    "test": "node --test tests/*.test.mjs",
     "typecheck": "next typegen && tsc --noEmit"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.25.0",
     "@daytonaio/sdk": "^0.245.0",
+    "@google/genai": "^3.12.0",
     "@react-three/drei": "^10.7.9",
     "@react-three/fiber": "^9.8.2",
+    "@vercel/functions": "^4.0.9",
+    "better-auth": "^1.7.32",
     "esbuild": "^0.25.12",
     "framer-motion": "^15.0.4",
     "geist": "^1.5.1",
@@ -24,6 +28,7 @@
     "lucide-react": "^1.97.0",
     "next": "^16.5.3",
     "openai": "^7.82.1",
+    "pg": "^8.23.1",
     "react": "~19.3.1",
     "react-dom": "~19.3.1",
     "three": "~0.181.2",
@@ -32,6 +37,7 @@
   "devDependencies": {
     "@tailwindcss/postcss": "^4.3.5",
     "@types/node": "^22.10.0",
+    "@types/pg": "^8.23.1",
     "@types/react": "~19.3.4",
     "@types/react-dom": "^19.3.0",
     "@types/three": "~0.181.0",

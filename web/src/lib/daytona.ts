@@ -8,6 +8,7 @@ import {
   getMockSandbox,
   listMockFiles,
   runMockCommand,
+  saveMockSandbox,
   type CommandResult,
   type MockSandbox,
 } from './mock-sandbox';
@@ -52,8 +53,8 @@ function daytona(): Daytona {
   return client;
 }
 
-function requireMock(id: string): MockSandbox {
-  const sandbox = getMockSandbox(id);
+async function requireMock(id: string): Promise<MockSandbox> {
+  const sandbox = await getMockSandbox(id);
   if (!sandbox) throw new SandboxNotFoundError(id);
   return sandbox;
 }
@@ -93,6 +94,7 @@ export async function createSandbox(): Promise<{ id: string; mode: SandboxMode }
   if (getSandboxMode() === 'mock') {
     const sandbox = createMockSandbox();
     appendMockLog(sandbox, `[mock] created in-memory sandbox ${sandbox.id}`);
+    await saveMockSandbox(sandbox);
     return { id: sandbox.id, mode: 'mock' };
   }
   const sandbox = await daytona().create(
@@ -110,10 +112,11 @@ export async function createSandbox(): Promise<{ id: string; mode: SandboxMode }
 /** Copies in the engine template and installs its packages. Safe to call again on a finished sandbox. */
 export async function scaffoldSandbox(id: string): Promise<{ created: boolean; output: string }> {
   if (isMockId(id)) {
-    const sandbox = requireMock(id);
+    const sandbox = await requireMock(id);
     if (sandbox.files.size > 0) return { created: false, output: '' };
     for (const file of await readTemplateFiles()) sandbox.files.set(file.path, file.content);
     appendMockLog(sandbox, `[mock] scaffolded ${sandbox.files.size} files from sandbox-template`);
+    await saveMockSandbox(sandbox);
     return { created: true, output: '' };
   }
 
@@ -136,9 +139,10 @@ export async function scaffoldSandbox(id: string): Promise<{ created: boolean; o
 export async function writeSandboxFile(id: string, path: string, content: string): Promise<SandboxFile> {
   const file = { path: normalizeSandboxPath(path), content };
   if (isMockId(id)) {
-    const sandbox = requireMock(id);
+    const sandbox = await requireMock(id);
     sandbox.files.set(file.path, content);
     appendMockLog(sandbox, `[mock] updated ${file.path} (${content.split('\n').length} lines)`);
+    await saveMockSandbox(sandbox);
     return file;
   }
   const sandbox = await requireRemote(id);
@@ -152,7 +156,7 @@ export async function writeSandboxFile(id: string, path: string, content: string
 export async function readSandboxFile(id: string, path: string): Promise<string> {
   const file = normalizeSandboxPath(path);
   if (isMockId(id)) {
-    const content = requireMock(id).files.get(file);
+    const content = (await requireMock(id)).files.get(file);
     if (content === undefined) throw new Error(`No such file: ${file}`);
     return content;
   }
@@ -163,7 +167,7 @@ export async function readSandboxFile(id: string, path: string): Promise<string>
 
 /** Every text file in the game, without installed packages or build output. */
 export async function listSandboxFiles(id: string): Promise<SandboxFile[]> {
-  if (isMockId(id)) return listMockFiles(requireMock(id));
+  if (isMockId(id)) return listMockFiles(await requireMock(id));
 
   const sandbox = await requireRemote(id);
   const project = await projectPath(sandbox);
@@ -189,20 +193,22 @@ export async function listSandboxFiles(id: string): Promise<SandboxFile[]> {
 }
 
 /** Runs one command in the game folder. The preview server is managed separately. */
-export async function runSandboxCommand(id: string, command: string): Promise<CommandResult> {
+export async function runSandboxCommand(id: string, command: string, secondsLeft: number): Promise<CommandResult> {
   if (/\b(npm run (dev|preview)|npm start|vite(?! build)(\s|$))/.test(command)) {
     return { exitCode: 1, output: 'SpawnEngine already runs the preview server and reloads it when files change.' };
   }
-  if (isMockId(id)) return runMockCommand(requireMock(id), command);
+  if (isMockId(id)) return runMockCommand(await requireMock(id), command);
   const sandbox = await requireRemote(id);
   const project = await projectPath(sandbox);
-  const result = await sandbox.process.executeCommand(`(${command}\n) 2>&1`, project, undefined, COMMAND_TIMEOUT_SECONDS);
+  const timeout = Math.floor(Math.min(COMMAND_TIMEOUT_SECONDS, secondsLeft));
+  if (timeout < 10) return { exitCode: 1, output: 'Not run yet, because this part of the build is out of time. Run it again.' };
+  const result = await sandbox.process.executeCommand(`(${command}\n) 2>&1`, project, undefined, timeout);
   return { exitCode: result.exitCode, output: tail(result.result) };
 }
 
 export async function deleteSandbox(id: string): Promise<void> {
   if (isMockId(id)) {
-    deleteMockSandbox(id);
+    await deleteMockSandbox(id);
     return;
   }
   const sandbox = await requireRemote(id);
@@ -213,10 +219,11 @@ export async function deleteSandbox(id: string): Promise<void> {
 /** Starts the preview server if it is not already up, and returns a URL for the iframe. */
 export async function startPreviewServer(id: string): Promise<string> {
   if (isMockId(id)) {
-    const sandbox = requireMock(id);
+    const sandbox = await requireMock(id);
     const bundle = await bundleMockSandbox(sandbox);
     for (const error of bundle.errors) appendMockLog(sandbox, `[mock] build error: ${error}`);
     if (bundle.ok) appendMockLog(sandbox, '[mock] compiled, preview ready');
+    await saveMockSandbox(sandbox);
     return `/preview-mock?sandbox=${encodeURIComponent(id)}`;
   }
 
@@ -244,7 +251,7 @@ export async function startPreviewServer(id: string): Promise<string> {
 /** Returns preview server output after `offset` bytes, and the offset to pass next time. */
 export async function readSandboxLogs(id: string, offset: number): Promise<{ text: string; offset: number }> {
   if (isMockId(id)) {
-    const { log } = requireMock(id);
+    const { log } = await requireMock(id);
     return { text: log.slice(offset), offset: log.length };
   }
   const sandbox = await requireRemote(id);
