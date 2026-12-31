@@ -91,6 +91,8 @@ const text = (body) => JSON.stringify(body.input);
 let modelCalls = 0;
 let lastMaxTokens = 0;
 const geminiRequests = [];
+/** Errors for the next Gemini requests, in order. Null lets one through. */
+const geminiErrors = [];
 const fakeModels = createServer(async (request, response) => {
   let text = '';
   for await (const chunk of request) text += chunk;
@@ -117,6 +119,14 @@ const fakeModels = createServer(async (request, response) => {
     if (text.includes('BUSY')) {
       response.writeHead(400, { 'Content-Type': 'application/json' });
       return response.end(JSON.stringify({ error: { code: 400, message: 'API key not valid.', status: 'INVALID_ARGUMENT' } }));
+    }
+    const code = geminiErrors.shift();
+    if (code) {
+      // The answer starts well and then breaks off, as when Google is overloaded.
+      const step = { type: 'function_call', id: `cut_${modelCalls}`, name: 'write_file', arguments: {} };
+      const events = [{ event_type: 'step.start', index: 0, step }, { event_type: 'error', error: { code, message: 'This model is currently experiencing high demand.' } }];
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      return response.end(events.map((event) => `event: ${event.event_type}\ndata: ${JSON.stringify(event)}\n\n`).join(''));
     }
     if (text.includes('PLAN')) return answerWithPlan(body, response);
     const isFirst = body.input.at(-1).type === 'user_input';
@@ -411,6 +421,41 @@ test('a build is only live once the game is written and has no errors', async ()
   const never = (await nia.build(other.id, 'PLAN NEVER')).text;
   assert.match(never, /stopped before it wrote your game/);
   assert.doesNotMatch(never, /"id":"live"/);
+});
+
+test('a build survives an overloaded Gemini', async () => {
+  const settings = { GEMINI_API_KEY: 'test', GOOGLE_GEMINI_BASE_URL: ai.ANTHROPIC_BASE_URL, ...LOGIN, ALLOWED_GITHUB_USERS: '*' };
+  const oli = await signIn(await startApp(settings), 'oli');
+  const { body: game } = await oli.newGame();
+  const from = geminiRequests.length;
+  // The game is written, then the model is busy, then its quota is gone.
+  geminiErrors.push(null, 'service_unavailable', 'quota_exceeded');
+  const { text } = await oli.build(game.id);
+  assert.match(text, /"id":"live","state":"done"/);
+  assert.match(text, /carrying on with gemini-4-hydrogen/);
+  assert.match(text, /"output":"Interrupted"/);
+  const sent = geminiRequests.slice(from);
+  assert.deepEqual(sent.map((body) => body.model), ['gemini-helium', 'gemini-helium', 'gemini-helium', 'gemini-4-hydrogen']);
+  assert.deepEqual(sent[3].input, sent[1].input, 'the standby gets the whole conversation');
+
+  // With every model down, a game that is written and has no errors still opens.
+  const { body: second } = await oli.newGame();
+  geminiErrors.push(null, 'quota_exceeded', 'quota_exceeded', 'quota_exceeded');
+  const saved = (await oli.build(second.id)).text;
+  assert.match(saved, /the game as written so far/);
+  assert.match(saved, /"id":"live","state":"done"/);
+
+  // Without a game, the build fails, is not counted, and can be continued.
+  const { body: third } = await oli.newGame();
+  const { buildsLeft } = (await oli.me()).usage;
+  geminiErrors.push(null, 'quota_exceeded', 'quota_exceeded', 'quota_exceeded');
+  const failed = (await oli.build(third.id, 'PLAN a car with track')).text;
+  assert.match(failed, /send \\"continue\\"/);
+  assert.doesNotMatch(failed, /"id":"live"/);
+  assert.equal((await oli.me()).usage.buildsLeft, buildsLeft);
+  assert.match((await oli.build(third.id, 'continue')).text, /"id":"live","state":"done"/);
+  assert.match(JSON.stringify(geminiRequests.at(-1).input), /a car with track/);
+  assert.equal((await oli.me()).usage.buildsLeft, buildsLeft - 1);
 });
 
 test('a long build carries on in parts and counts once', async () => {

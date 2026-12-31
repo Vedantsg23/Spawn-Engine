@@ -81,6 +81,12 @@ export class Review {
   }
 }
 
+/** True when the game is written and has no errors, so that it can be opened even if the AI provider fails now. */
+export async function isPlayable({ sandboxId, clock, signal }: Pick<ReviewedRun, 'sandboxId' | 'clock' | 'signal'>): Promise<boolean> {
+  if (signal.aborted || (await readSandboxFile(sandboxId, MAIN)) === (await readStarterGame())) return false;
+  return (await runSandboxCommand(sandboxId, 'npx tsc --noEmit', clock.secondsLeft())).exitCode === 0;
+}
+
 /** Hides what the model says, but not what it does. */
 export function withoutWords(emit: EmitEvent): EmitEvent {
   return (event) => {

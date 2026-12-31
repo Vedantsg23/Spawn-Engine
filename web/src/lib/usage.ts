@@ -16,13 +16,15 @@ export interface Meter {
 /** Where a build continues in its next part. */
 export type Stage = 'agent' | 'preview';
 
+export type Outcome = 'ended' | 'failed' | 'provider-failed';
+
 export interface Build {
   meter: Meter;
   /** Where to begin, or null for a new build. */
   stage: Stage | null;
   pause: (stage: Stage) => Promise<void>;
-  /** Call when the build ends. A build that failed before it cost anything is not counted. */
-  finish: (failed: boolean) => Promise<void>;
+  /** Call when the build ends. A build is not counted if it failed before it cost anything, or if the AI provider broke it. */
+  finish: (outcome: Outcome) => Promise<void>;
 }
 
 const RESETS = 'It resets at midnight UTC.';
@@ -36,7 +38,7 @@ const NOT_PAUSED = 'This build cannot be continued. Send your message again.';
 const limitReached = (what: string): AccessError => new AccessError(429, `${what} ${RESETS}`);
 
 async function count(playerId: string, kind: 'build' | 'game', client?: PoolClient): Promise<number> {
-  const [row] = await query(`SELECT count(*) AS n FROM usage WHERE day = ${TODAY} AND user_id = $1 AND kind = $2`, [playerId, kind], client);
+  const [row] = await query(`SELECT count(*) AS n FROM usage WHERE day = ${TODAY} AND user_id = $1 AND kind = $2 AND parts > 0`, [playerId, kind], client);
   return Number(row?.n);
 }
 
@@ -78,9 +80,11 @@ function trackedBuild(playerId: string, id: unknown, stage: Stage | null): Build
     pause: async (next) => {
       await query('UPDATE usage SET paused_at = $1, running_until = now() + make_interval(secs => $2) WHERE id = $3', [next, PAUSE_SECONDS, id]);
     },
-    finish: async (failed) => {
-      if (failed) await query('DELETE FROM usage WHERE id = $1 AND usd = 0', [id]);
-      await query('UPDATE usage SET running_until = NULL, paused_at = NULL WHERE id = $1', [id]);
+    finish: async (outcome) => {
+      if (outcome !== 'ended') await query('DELETE FROM usage WHERE id = $1 AND usd = 0', [id]);
+      // With no parts the row still counts as money spent, but not as a build.
+      const parts = outcome === 'provider-failed' ? '0' : 'parts';
+      await query(`UPDATE usage SET running_until = NULL, paused_at = NULL, parts = ${parts} WHERE id = $1`, [id]);
     },
   };
 }
