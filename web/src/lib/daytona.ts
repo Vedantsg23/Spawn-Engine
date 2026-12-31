@@ -224,6 +224,7 @@ export async function startPreviewServer(id: string): Promise<string> {
     for (const error of bundle.errors) appendMockLog(sandbox, `[mock] build error: ${error}`);
     if (bundle.ok) appendMockLog(sandbox, '[mock] compiled, preview ready');
     await saveMockSandbox(sandbox);
+    if (!bundle.ok) throw new Error(`The game does not compile yet. Ask me to fix it:\n${tail(bundle.errors.join('\n'))}`);
     return `/preview-mock?sandbox=${encodeURIComponent(id)}`;
   }
 

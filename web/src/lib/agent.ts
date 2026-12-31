@@ -7,6 +7,7 @@ import { loadConversation, saveConversation } from './conversations';
 import { runDemoAgent } from './demo-agent';
 import { affordableOutput, costInUsd, interruptedCostInUsd } from './prices';
 import { SYSTEM_PROMPT } from './prompt';
+import { isPlayable, Review, withoutWords, type ReviewRequest } from './review';
 import { describeToolCall, executeTool, TOOLS } from './tools';
 import type { AgentProvider, EmitEvent, HistoryTurn } from './types';
 import type { Meter } from './usage';
@@ -45,6 +46,11 @@ export class AgentError extends Error {
   override name = 'AgentError';
 }
 
+/** The AI provider let the build down, for example because it is overloaded. Such a build is not counted. */
+export class ProviderError extends AgentError {
+  override name = 'ProviderError';
+}
+
 export function getAgentConfig(): AgentConfig {
   const requested = process.env.AI_PROVIDER?.trim().toLowerCase();
   const keys = { anthropic: process.env.ANTHROPIC_API_KEY, openai: process.env.OPENAI_API_KEY, gemini: process.env.GEMINI_API_KEY };
@@ -55,6 +61,24 @@ export function getAgentConfig(): AgentConfig {
 }
 
 export async function runAgent(run: AgentRun): Promise<AgentResult> {
+  // An earlier part may have written the game already.
+  let hasWritten = run.isNextPart;
+  const emit: EmitEvent = (event) => {
+    if (event.type === 'file') hasWritten = true;
+    run.emit(event);
+  };
+  try {
+    return await runProvider({ ...run, emit });
+  } catch (error) {
+    if (!(error instanceof ProviderError) || !hasWritten || !(await isPlayable(run))) throw error;
+    console.warn('The AI provider failed after the game was written', error);
+    emit({ type: 'log', text: `[agent] ${error.message}` });
+    emit({ type: 'assistant_delta', text: '\n\nThe AI service stopped answering before I could finish checking, so this is the game as written so far. Send "continue" later if something is missing.' });
+    return 'finished';
+  }
+}
+
+async function runProvider(run: AgentRun): Promise<AgentResult> {
   const { provider, model } = getAgentConfig();
   if (provider === 'anthropic' && model) return runAnthropic(run, model);
   if (provider === 'openai' && model) return runOpenAI(run, model);
@@ -67,7 +91,8 @@ export async function runAgent(run: AgentRun): Promise<AgentResult> {
 type SavedConversation =
   | { provider: 'anthropic'; messages: Anthropic.Beta.BetaMessageParam[] }
   | { provider: 'openai'; previousId?: string; input: OpenAI.Responses.ResponseInput; contextTokens: number }
-  | { provider: 'gemini'; steps: Interactions.Step[] };
+  /** `model` is the one in use, which is a standby after the usual one was too busy. */
+  | { provider: 'gemini'; steps: Interactions.Step[]; model?: string; failures?: number };
 
 async function loadSaved<P extends SavedConversation['provider']>(run: AgentRun, provider: P) {
   const saved = (await loadConversation(run.sandboxId)) as SavedConversation | null;
@@ -107,13 +132,21 @@ class Exchange {
     this.outputChars += text.length;
   }
 
+  seconds(): number {
+    return (Date.now() - this.startedAt) / 1000;
+  }
+
   interruptedCost(model: string): number {
-    const seconds = (Date.now() - this.startedAt) / 1000;
-    return interruptedCostInUsd(model, { inputChars: this.inputChars, outputChars: this.outputChars, seconds });
+    return interruptedCostInUsd(model, { inputChars: this.inputChars, outputChars: this.outputChars, seconds: this.seconds() });
   }
 }
 
 const TOO_SLOW = 'One step took too long to write. The game so far is saved. Ask for a smaller change.';
+
+/** No status means that the error arrived in the middle of an answer, or that there was no answer. */
+function isOutage(status: unknown): boolean {
+  return typeof status !== 'number' || status >= 500 || status === 408 || status === 429;
+}
 
 function isAbort(error: unknown, signal: AbortSignal): boolean {
   return signal.aborted || error instanceof Anthropic.APIUserAbortError || error instanceof OpenAI.APIUserAbortError;
@@ -154,7 +187,11 @@ function usableContent(content: Anthropic.Beta.BetaContentBlock[]): Anthropic.Be
 }
 
 async function runAnthropic(run: AgentRun, model: string): Promise<AgentResult> {
-  const { sandboxId, meter, clock, emit } = run;
+  const { sandboxId, meter, clock } = run;
+  const review = new Review(run);
+  const { emit } = review;
+  /** What the review sent the model back to do, for its next response only. */
+  let request: ReviewRequest | null = null;
   const signal = AbortSignal.any([run.signal, clock.timeUp]);
   const client = new Anthropic();
   const options = anthropicOptions(model);
@@ -188,7 +225,7 @@ async function runAnthropic(run: AgentRun, model: string): Promise<AgentResult> 
           },
           { signal },
         ),
-        emit,
+        request?.isQuiet ? withoutWords(emit) : emit,
         exchange,
       );
       retries = 0;
@@ -232,8 +269,11 @@ async function runAnthropic(run: AgentRun, model: string): Promise<AgentResult> 
     }
     if (message.stop_reason !== 'tool_use') {
       if (content.length > 0) messages.push({ role: 'assistant', content });
+      request = await review.next();
+      if (request) messages.push({ role: 'user', content: request.text });
       await save();
-      return 'finished';
+      if (!request) return 'finished';
+      continue;
     }
 
     const results: Anthropic.Beta.BetaToolResultBlockParam[] = [];
@@ -242,6 +282,7 @@ async function runAnthropic(run: AgentRun, model: string): Promise<AgentResult> 
       const { ok, output } = await executeTool(sandboxId, call.id, call.name, call.input, emit, clock.secondsLeft());
       results.push({ type: 'tool_result', tool_use_id: call.id, content: output, is_error: !ok });
     }
+    request = null;
     messages.push({ role: 'assistant', content }, { role: 'user', content: results });
     await save();
   }
@@ -283,9 +324,9 @@ async function streamAnthropicTurn(
 function describeAnthropicError(error: unknown, model: string): Error {
   if (error instanceof Anthropic.AuthenticationError) return new AgentError('Anthropic rejected the API key. Check ANTHROPIC_API_KEY.');
   if (error instanceof Anthropic.NotFoundError) return new AgentError(`Anthropic has no model called "${model}". Check AI_MODEL.`);
-  if (error instanceof Anthropic.RateLimitError) return new AgentError('Anthropic rate limit reached. Wait a minute, then try again.');
-  if (error instanceof Anthropic.APIConnectionError) return new AgentError('Could not reach the Anthropic API. Check your connection.');
-  if (error instanceof Anthropic.APIError) return new AgentError(`Anthropic API error ${error.status ?? ''}: ${error.message}`);
+  if (error instanceof Anthropic.RateLimitError) return new ProviderError('Anthropic rate limit reached. Wait a minute, then try again.');
+  if (error instanceof Anthropic.APIConnectionError) return new ProviderError('Could not reach the Anthropic API. Check your connection.');
+  if (error instanceof Anthropic.APIError) return new (isOutage(error.status) ? ProviderError : AgentError)(`Anthropic API error ${error.status ?? ''}: ${error.message}`);
   return error instanceof Error ? error : new Error(String(error));
 }
 
@@ -302,7 +343,11 @@ const OPENAI_TOOLS: OpenAI.Responses.FunctionTool[] = TOOLS.map((tool) => ({
 const OPENAI_MAX_OUTPUT = 128_000;
 
 async function runOpenAI(run: AgentRun, model: string): Promise<AgentResult> {
-  const { sandboxId, meter, clock, emit } = run;
+  const { sandboxId, meter, clock } = run;
+  const review = new Review(run);
+  const { emit } = review;
+  /** What the review sent the model back to do, for its next response only. */
+  let request: ReviewRequest | null = null;
   const signal = AbortSignal.any([run.signal, clock.timeUp]);
   const client = new OpenAI();
   const saved = await loadSaved(run, 'openai');
@@ -320,24 +365,26 @@ async function runOpenAI(run: AgentRun, model: string): Promise<AgentResult> {
       return 'paused';
     }
     let response: OpenAI.Responses.Response | null = null;
+    const needsTool: boolean = request?.needsTool ?? false;
     const maxTokens = await maxOutput(meter, model, OPENAI_MAX_OUTPUT);
     // Earlier turns are stored by OpenAI, so their size is taken from the last reported usage.
     const exchange = new Exchange(SYSTEM_PROMPT.length + JSON.stringify(input).length + contextTokens * 3);
     try {
-      const stream = await client.responses.create(
-        { model, instructions: SYSTEM_PROMPT, tools: OPENAI_TOOLS, input, previous_response_id: previousId, ...(maxTokens < OPENAI_MAX_OUTPUT && { max_output_tokens: maxTokens }), stream: true },
+      const stream: AsyncIterable<OpenAI.Responses.ResponseStreamEvent> = await client.responses.create(
+        { model, instructions: SYSTEM_PROMPT, tools: OPENAI_TOOLS, input, previous_response_id: previousId, ...(needsTool && { tool_choice: 'required' as const }), ...(maxTokens < OPENAI_MAX_OUTPUT && { max_output_tokens: maxTokens }), stream: true },
         { signal },
       );
       const progress = new Map<string, ToolProgress>();
+      const say = request?.isQuiet ? withoutWords(emit) : emit;
       for await (const event of stream) {
         exchange.started = true;
         switch (event.type) {
           case 'response.output_text.delta':
             exchange.receive(event.delta);
-            emit({ type: 'assistant_delta', text: event.delta });
+            say({ type: 'assistant_delta', text: event.delta });
             break;
           case 'response.output_text.done':
-            emit({ type: 'assistant_delta', text: '\n\n' });
+            say({ type: 'assistant_delta', text: '\n\n' });
             break;
           case 'response.output_item.added':
             if (event.item.type === 'function_call' && event.item.id) {
@@ -354,7 +401,7 @@ async function runOpenAI(run: AgentRun, model: string): Promise<AgentResult> {
             response = event.response;
             break;
           case 'error':
-            throw new AgentError(`OpenAI error: ${event.message}`);
+            throw new ProviderError(`OpenAI error: ${event.message}`);
         }
       }
     } catch (error) {
@@ -379,7 +426,7 @@ async function runOpenAI(run: AgentRun, model: string): Promise<AgentResult> {
     } else {
       await meter.charge(exchange.interruptedCost(model));
     }
-    if (!response) throw new AgentError('The connection to OpenAI closed early. Try again.');
+    if (!response) throw new ProviderError('The connection to OpenAI closed early. Try again.');
     if (response.status === 'failed') throw new AgentError(`OpenAI error: ${response.error?.message ?? 'the response failed'}`);
     if (response.status === 'incomplete' && maxTokens < OPENAI_MAX_OUTPUT) throw new AgentError(BUDGET_GONE);
     if (response.status === 'incomplete') throw new AgentError('The response stopped before it finished. Ask for a smaller change.');
@@ -392,10 +439,11 @@ async function runOpenAI(run: AgentRun, model: string): Promise<AgentResult> {
       const { output } = await executeTool(sandboxId, call.call_id, call.name, parseJson(call.arguments), emit, clock.secondsLeft());
       results.push({ type: 'function_call_output', call_id: call.call_id, output });
     }
+    request = calls.length === 0 ? await review.next() : null;
     previousId = response.id;
-    input = results;
+    input = request ? [{ role: 'user', content: request.text }] : results;
     await save();
-    if (calls.length === 0) return 'finished';
+    if (calls.length === 0 && !request) return 'finished';
   }
   throw new AgentError(`Stopped after ${MAX_TURNS} steps. The game so far is saved, so you can ask me to continue.`);
 }
@@ -411,9 +459,9 @@ function parseJson(text: string): unknown {
 function describeOpenAIError(error: unknown, model: string): Error {
   if (error instanceof OpenAI.AuthenticationError) return new AgentError('OpenAI rejected the API key. Check OPENAI_API_KEY.');
   if (error instanceof OpenAI.NotFoundError) return new AgentError(`OpenAI has no model called "${model}". Check AI_MODEL.`);
-  if (error instanceof OpenAI.RateLimitError) return new AgentError('OpenAI rate limit or quota reached. Wait a minute, or check your plan.');
-  if (error instanceof OpenAI.APIConnectionError) return new AgentError('Could not reach the OpenAI API. Check your connection.');
-  if (error instanceof OpenAI.APIError) return new AgentError(`OpenAI API error ${error.status ?? ''}: ${error.message}`);
+  if (error instanceof OpenAI.RateLimitError) return new ProviderError('OpenAI rate limit or quota reached. Wait a minute, or check your plan.');
+  if (error instanceof OpenAI.APIConnectionError) return new ProviderError('Could not reach the OpenAI API. Check your connection.');
+  if (error instanceof OpenAI.APIError) return new (isOutage(error.status) ? ProviderError : AgentError)(`OpenAI API error ${error.status ?? ''}: ${error.message}`);
   return error instanceof Error ? error : new Error(String(error));
 }
 
@@ -429,16 +477,43 @@ const GEMINI_TOOLS: Interactions.Tool[] = TOOLS.map((tool) => ({
 /** The most that Gemini writes in one normal response, thinking included. */
 const GEMINI_MAX_OUTPUT = 65_536;
 
-async function runGemini(run: AgentRun, model: string): Promise<AgentResult> {
-  const { sandboxId, meter, clock, emit } = run;
+/** Used in this order when the chosen model stays busy. Google lists both as stable and free of charge, with limits of their own. */
+const GEMINI_STANDBYS = ['gemini-4-hydrogen', 'gemini-3.8-flash'];
+/** Seconds to wait before asking the same busy model again. */
+const GEMINI_WAITS = [5, 15];
+/** A model that fails after this many seconds is not asked again, because each try costs too much of the build's time. */
+const SLOW_FAILURE_SECONDS = 60;
+
+async function runGemini(run: AgentRun, usualModel: string): Promise<AgentResult> {
+  const { sandboxId, meter, clock } = run;
+  const review = new Review(run);
+  const { emit } = review;
+  /** What the review sent the model back to do, for its next response only. */
+  let request: ReviewRequest | null = null;
   const signal = AbortSignal.any([run.signal, clock.timeUp]);
-  const client = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-  const saved = (await loadSaved(run, 'gemini'))?.steps;
+  // Set here because the library's own default changes between releases. Google documents Helium on v1beta.
+  const client = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY, apiVersion: 'v1beta' });
+  const loaded = await loadSaved(run, 'gemini');
+  const saved = loaded?.steps;
+  // Every new message tries the usual model first.
+  let model = (run.isNextPart && loaded?.model) || usualModel;
+  let failures = (run.isNextPart && loaded?.failures) || 0;
   // The whole conversation is sent each time, so a game can be picked up again after Google has forgotten it.
   const steps: Interactions.Step[] = [...(saved ?? [])];
   if (!run.isNextPart) steps.push({ type: 'user_input', content: [{ type: 'text', text: saved ? run.prompt : withRecap(run) }] });
   // Steps are only added in whole turns, so a stopped or failed run never leaves an unanswered tool call.
-  const save = (): Promise<void> => saveConversation(sandboxId, { provider: 'gemini', steps } satisfies SavedConversation);
+  const save = (): Promise<void> => saveConversation(sandboxId, { provider: 'gemini', steps, model, failures } satisfies SavedConversation);
+  let retries = 0;
+  /** Moves on to the next model, or returns false when there is none left. */
+  const useStandby = (): boolean => {
+    const models = [usualModel, ...GEMINI_STANDBYS.filter((name) => name !== usualModel)];
+    const next = models[models.indexOf(model) + 1];
+    if (!next) return false;
+    emit({ type: 'assistant_delta', text: `\n\n${model} is not available right now, so I am carrying on with ${next}.\n\n` });
+    model = next;
+    failures = 0;
+    return true;
+  };
 
   for (let turn = 0; turn < MAX_TURNS; turn += 1) {
     const startedEarly = clock.hasShare(0.9);
@@ -464,21 +539,38 @@ async function runGemini(run: AgentRun, model: string): Promise<AgentResult> {
             max_output_tokens: maxTokens,
             // Older models do not all accept a level.
             ...(/^gemini-(helium|4-)/.test(model) && { thinking_level: 'medium' as const }),
-            stream_function_call_arguments: true,
+            ...(request?.needsTool && { tool_choice: 'any' as const }),
           },
         },
         { signal },
       );
-      answer = await readGeminiAnswer(stream, emit, exchange);
+      answer = await readGeminiAnswer(stream, request?.isQuiet ? withoutWords(emit) : emit, exchange);
     } catch (error) {
-      if (exchange.started || isAbort(error, signal)) await meter.charge(exchange.interruptedCost(model));
+      // Google does not charge for a request that it failed itself.
+      const isFree = error instanceof GeminiStreamError && !isAbort(error, signal);
+      if (!isFree && (exchange.started || isAbort(error, signal))) await meter.charge(exchange.interruptedCost(model));
       if (run.signal.aborted) return 'finished';
       if (clock.timeUp.aborted) {
-        if (startedEarly) throw new AgentError(TOO_SLOW);
+        // A model that said nothing in all that time is overloaded. The next part asks another one.
+        if (startedEarly && (exchange.started || !useStandby())) throw new AgentError(TOO_SLOW);
         await save();
         return 'paused';
       }
-      throw describeGeminiError(error, model);
+      const isStandby = model !== usualModel;
+      if (!isOutage(statusOf(error)) && !isStandby) throw describeGeminiError(error, model);
+      emit({ type: 'log', text: `[agent] ${model} failed: ${error instanceof Error ? error.message : String(error)}` });
+      const wait = GEMINI_WAITS[failures];
+      if (wait !== undefined && isOutage(statusOf(error)) && !isOutOfQuota(error) && exchange.seconds() < SLOW_FAILURE_SECONDS) {
+        failures += 1;
+        emit({ type: 'log', text: `[agent] trying again in ${wait} seconds` });
+        await waitFor(wait, signal);
+        if (run.signal.aborted) return 'finished';
+        continue;
+      }
+      if (useStandby()) continue;
+      // The message is kept, so that "continue" is enough to pick the build up again.
+      await save();
+      throw new ProviderError('Google\'s Gemini models are too busy right now, or your key has reached its limit. Your game so far is saved. Wait a few minutes, then send "continue".');
     }
 
     const { usage, status } = answer;
@@ -496,12 +588,17 @@ async function runGemini(run: AgentRun, model: string): Promise<AgentResult> {
     } else {
       await meter.charge(exchange.interruptedCost(model));
     }
-    if (!status) throw new AgentError('The connection to Gemini closed early. Try again.');
+    failures = 0;
+    const isComplete = status === 'completed' || status === 'requires_action';
+    // Gemini wrote a tool call that Google could not read. Ask again.
+    if (!isComplete && !isCutOff && (retries += 1) <= MAX_STREAM_RETRIES) {
+      emit({ type: 'log', text: `[agent] Gemini stopped early (${status}), trying again` });
+      continue;
+    }
     if (isCutOff && maxTokens < GEMINI_MAX_OUTPUT) throw new AgentError(BUDGET_GONE);
     if (isCutOff) throw new AgentError('The response hit the length limit before it finished. Ask for a smaller change.');
-    if (status !== 'completed' && status !== 'requires_action') {
-      throw new AgentError('Gemini stopped without an answer. Try describing the game in a different way.');
-    }
+    if (!isComplete) throw new AgentError('Gemini stopped without an answer. Try describing the game in a different way.');
+    retries = 0;
     emit({ type: 'log', text: `[agent] ${model}: ${usage?.total_output_tokens ?? 0} tokens written, ${usage?.total_cached_tokens ?? 0} read from cache` });
 
     const results: Interactions.Step[] = [];
@@ -509,11 +606,13 @@ async function runGemini(run: AgentRun, model: string): Promise<AgentResult> {
       if (step.type !== 'function_call') continue;
       if (run.signal.aborted) return 'finished';
       const { ok, output } = await executeTool(sandboxId, step.id, step.name, step.arguments, emit, clock.secondsLeft());
-      results.push({ type: 'function_result', call_id: step.id, name: step.name, result: output, is_error: !ok });
+      results.push({ type: 'function_result', call_id: step.id, name: step.name, result: [{ type: 'text', text: output }], is_error: !ok });
     }
     steps.push(...answer.steps, ...results);
+    request = results.length === 0 ? await review.next() : null;
+    if (request) steps.push({ type: 'user_input', content: [{ type: 'text', text: request.text }] });
     await save();
-    if (results.length === 0) return 'finished';
+    if (results.length === 0 && !request) return 'finished';
   }
   throw new AgentError(`Stopped after ${MAX_TURNS} steps. The game so far is saved, so you can ask me to continue.`);
 }
@@ -521,22 +620,38 @@ async function runGemini(run: AgentRun, model: string): Promise<AgentResult> {
 interface GeminiAnswer {
   /** Complete steps, thoughts and their signatures included, because Gemini needs them back unchanged. */
   steps: Interactions.Step[];
-  /** Missing when the stream ended too soon. */
-  status?: string;
+  status: string;
   usage?: Interactions.Usage;
 }
 
 async function readGeminiAnswer(stream: AsyncIterable<Interactions.InteractionSSEEvent>, emit: EmitEvent, exchange: Exchange): Promise<GeminiAnswer> {
+  const calls = new Set<string>();
+  try {
+    return await readGeminiSteps(stream, emit, exchange, calls);
+  } catch (error) {
+    // These calls never run, so do not leave them spinning in the chat.
+    for (const id of calls) emit({ type: 'tool_result', id, ok: false, output: 'Interrupted' });
+    throw error;
+  }
+}
+
+async function readGeminiSteps(
+  stream: AsyncIterable<Interactions.InteractionSSEEvent>,
+  emit: EmitEvent,
+  exchange: Exchange,
+  calls: Set<string>,
+): Promise<GeminiAnswer> {
   const open = new Map<number, { step: Interactions.Step; json: string; progress?: ToolProgress }>();
-  const answer: GeminiAnswer = { steps: [] };
+  const answer: GeminiAnswer = { steps: [], status: '' };
   for await (const event of stream) {
     exchange.started = true;
-    if (event.event_type === 'error') throw new AgentError(`Gemini error: ${event.error?.message ?? 'the response failed'}`);
+    if (event.event_type === 'error') throw new GeminiStreamError(event.error?.message ?? 'the response failed', event.error?.code);
     if (event.event_type === 'interaction.completed') {
       answer.status = event.interaction.status;
       answer.usage = event.interaction.usage;
     } else if (event.event_type === 'step.start') {
       const { step } = event;
+      if (step.type === 'function_call') calls.add(step.id);
       open.set(event.index, { step, json: '', progress: step.type === 'function_call' ? new ToolProgress(step.id, step.name, emit) : undefined });
       if (step.type === 'model_output') for (const part of step.content ?? []) if (part.type === 'text') emit({ type: 'assistant_delta', text: part.text });
     } else if (event.event_type === 'step.delta') {
@@ -571,19 +686,50 @@ async function readGeminiAnswer(stream: AsyncIterable<Interactions.InteractionSS
       answer.steps.push(step);
     }
   }
+  if (!answer.status) throw new Error('The connection to Gemini closed early.');
   return answer;
+}
+
+/** Google can also report a problem inside an answer that began well. These errors have a code in words and no status. */
+class GeminiStreamError extends Error {
+  constructor(
+    message: string,
+    readonly code: string | undefined,
+  ) {
+    super(message);
+  }
+}
+
+/** Codes that asking again cannot help, from Google's list of API errors. */
+const GEMINI_REFUSALS: Record<string, number> = {
+  invalid_request: 400, failed_precondition: 400, parameter_unknown: 400, out_of_range: 416, authentication: 401, payment_required: 402,
+  permission_denied: 403, not_found: 404, model_not_found: 404,
+};
+
+function statusOf(error: unknown): unknown {
+  if (error instanceof GeminiStreamError) return GEMINI_REFUSALS[error.code ?? ''];
+  return error instanceof Error ? Reflect.get(error, 'status') : undefined;
+}
+
+/** A used up daily limit does not come back within a build. */
+function isOutOfQuota(error: unknown): boolean {
+  return error instanceof Error && /quota/i.test(`${String(Reflect.get(error, 'code'))} ${error.message}`);
+}
+
+/** Also ends when the signal aborts. The loop then notices by itself. */
+function waitFor(seconds: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, seconds * 1000);
+    signal.addEventListener('abort', () => (clearTimeout(timer), resolve()), { once: true });
+  });
 }
 
 function describeGeminiError(error: unknown, model: string): Error {
   if (!(error instanceof Error) || error instanceof AgentError) return error instanceof Error ? error : new Error(String(error));
-  const status: unknown = Reflect.get(error, 'status');
+  const status = statusOf(error);
   if (status === 401 || status === 403 || /api key/i.test(error.message)) return new AgentError('Google rejected the API key. Check GEMINI_API_KEY.');
   if (status === 404) return new AgentError(`Gemini has no model called "${model}". Check AI_MODEL.`);
-  if (status === 429) {
-    return new AgentError('Gemini\'s rate limit is reached. The game so far is saved. Wait a minute and ask me to continue. Free keys also have a daily limit.');
-  }
-  if (typeof status === 'number') return new AgentError(`Gemini API error ${error.message}`);
-  return new AgentError('Could not reach the Gemini API. Try again.');
+  return new AgentError(`Gemini API error ${error.message}`);
 }
 
 // --- Shared ------------------------------------------------------------------

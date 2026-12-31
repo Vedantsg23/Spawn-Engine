@@ -1,11 +1,11 @@
 import { after } from 'next/server';
-import { runAgent } from '@/lib/agent';
+import { ProviderError, runAgent } from '@/lib/agent';
 import { listSandboxFiles, readSandboxLogs, scaffoldSandbox, startPreviewServer } from '@/lib/daytona';
 import { requirePlayer, type Player } from '@/lib/auth';
 import { Clock } from '@/lib/clock';
 import { badRequest, describeError, errorResponse, readJson } from '@/lib/http';
 import type { AgentStreamEvent, BuildStepId, HistoryTurn } from '@/lib/types';
-import { continueBuild, requireGame, startBuild, type Build, type Meter, type Stage } from '@/lib/usage';
+import { continueBuild, requireGame, startBuild, type Build, type Meter, type Outcome, type Stage } from '@/lib/usage';
 
 export const maxDuration = 300;
 
@@ -61,7 +61,7 @@ export async function POST(request: Request): Promise<Response> {
       };
       const emit = (event: AgentStreamEvent): void => send(`data: ${JSON.stringify(event)}\n\n`);
       const heartbeat = setInterval(() => send(': keep-alive\n\n'), HEARTBEAT_MS);
-      let failed = false;
+      let outcome: Outcome = 'ended';
       let paused = false;
       try {
         const next = await buildGame({
@@ -71,14 +71,14 @@ export async function POST(request: Request): Promise<Response> {
         if (next && paused) await build.pause(next);
         emit({ type: paused ? 'continue' : 'done' });
       } catch (error) {
-        failed = true;
+        outcome = error instanceof ProviderError ? 'provider-failed' : 'failed';
         console.error(error);
         emit({ type: 'error', message: describeError(error) });
       } finally {
         clearInterval(heartbeat);
         clock.stop();
-        if (!paused || failed) {
-          await build.finish(failed).catch((error: unknown) => console.error('Could not record the end of a build', error));
+        if (!paused || outcome !== 'ended') {
+          await build.finish(outcome).catch((error: unknown) => console.error('Could not record the end of a build', error));
         }
         recorded();
         if (open) controller.close();

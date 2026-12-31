@@ -77,7 +77,7 @@ Open <http://localhost:3000> and pick a starter game.
 
 Mock Mode keeps games in the server's memory, so they are gone after a restart. Without an AI key, the demo agent picks the closest of five prebuilt games and can change jump, speed, gravity, fire rate and sky color.
 
-You can add only an AI key and stay in Mock Mode. The agent then writes real games, but its type check becomes a syntax and import check, because Mock Mode has no shell.
+You can add only an AI key and stay in Mock Mode. The agent then writes real games and type checks them, but it cannot run other commands, because Mock Mode has no shell.
 
 ### Real Daytona Mode
 
@@ -142,7 +142,7 @@ Good follow-ups: "add a boss at 500 points", "make it feel heavier", "add a high
 
 **Changes do not hot reload.** Inside a sandbox, Vite's reload socket has to go through port 443 over `wss`, which `SPAWN_SANDBOX=1` turns on. A company proxy that blocks WebSockets also stops it, but the Reload button still works. For an exported game, port 5173 must be free.
 
-**Rate limit or quota errors.** The chat shows the provider's message. Wait a minute and send your prompt again: files that were already written are kept. A smaller model in `AI_MODEL` usually has higher limits.
+**Busy, rate limit or quota errors.** When Gemini is overloaded, the studio asks again and then carries on with `gemini-4-hydrogen` and `gemini-3.8-flash`. If those fail too, a game that is already written and has no errors still opens. Otherwise the build is not counted against the daily limit. Wait a few minutes and send "continue": files that were already written are kept. A smaller model in `AI_MODEL` usually has higher limits.
 
 **The canvas is blank.** Check the Terminal tab for a `[game] error` line and press "Fix it" in the preview. If every game is blank, open `chrome://gpu` and check that WebGL 2 is on, then turn on hardware acceleration in the browser settings. The landing page falls back to a still background without WebGL.
 
