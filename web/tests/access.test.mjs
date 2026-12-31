@@ -319,6 +319,7 @@ test('daily limits stop builds, new games and AI spending', async () => {
   const games = [];
   for (let index = 0; index < 4; index += 1) games.push((await cat.newGame()).body.id);
   assert.equal((await cat.newGame()).status, 429);
+  assert.equal((await cat.post('/api/sandbox/reset', { sandboxId: games[3] })).status, 429, 'a refused reset keeps the game, as checked below');
   const seen = await Promise.all(games.map(async (id) => (await cat.call(`/api/sandbox/files?sandboxId=${id}`)).status));
   assert.deepEqual(seen, [404, 404, 200, 200], 'only the two newest games are kept');
 

@@ -191,6 +191,7 @@ export async function resetSandbox(): Promise<void> {
   abortRun();
   const run = new AbortController();
   activeRun = run;
+  const before = store();
   store().resetForNewSandbox();
   store().setStreaming(true);
   store().advanceStep('provision', 'active');
@@ -206,7 +207,11 @@ export async function resetSandbox(): Promise<void> {
     store().reloadPreview();
   } catch (error) {
     if (run.signal.aborted) return;
-    store().advanceStep('provision', 'error');
+    // Nothing was replaced, so put the game back.
+    const { sandbox, messages, logs, files, selectedFilePath } = before;
+    const buildSteps = before.buildSteps.map((step) => (step.state === 'active' ? { ...step, state: 'pending' as const } : step));
+    useStudioStore.setState({ sandbox, messages, logs, files, selectedFilePath, buildSteps, status: sandbox?.previewUrl ? 'running' : 'idle' });
+    store().stopRunningTools('Stopped');
     store().failAssistantMessage(error instanceof Error ? error.message : String(error));
   } finally {
     if (activeRun === run) {

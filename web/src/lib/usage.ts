@@ -176,15 +176,22 @@ export async function requireGame(player: Player, sandboxId: string): Promise<vo
   if (rows.length === 0) throw new SandboxNotFoundError(sandboxId);
 }
 
+/** Refuses if this player cannot start a new game today. */
+export async function requireNewGameLeft(player: Player, client?: PoolClient): Promise<void> {
+  if (!player.limited) return;
+  const { newGamesPerUser } = getLimits();
+  if ((await count(player.id, 'game', client)) + 1 > newGamesPerUser) {
+    throw limitReached(`You have started all ${Math.floor(newGamesPerUser)} of your new games for today.`);
+  }
+}
+
 /** Creates a sandbox that belongs to this player, and retires their oldest ones. */
 export async function createGame(player: Player): Promise<{ id: string; mode: SandboxMode }> {
   if (!player.limited) return createSandbox();
-  const { newGamesPerUser, savedGamesPerUser } = getLimits();
+  const { savedGamesPerUser } = getLimits();
   // Counted before the slow part, so that many requests at once cannot slip past the limit.
   const usageId = await withUsageLock(async (client) => {
-    if ((await count(player.id, 'game', client)) + 1 > newGamesPerUser) {
-      throw limitReached(`You have started all ${Math.floor(newGamesPerUser)} of your new games for today.`);
-    }
+    await requireNewGameLeft(player, client);
     const [row] = await query("INSERT INTO usage (user_id, kind) VALUES ($1, 'game') RETURNING id", [player.id], client);
     return row?.id;
   });

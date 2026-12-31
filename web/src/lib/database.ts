@@ -45,7 +45,9 @@ const shared = globalThis as typeof globalThis & { __spawnPool?: Pool };
 
 export function pool(): Pool {
   if (shared.__spawnPool) return shared.__spawnPool;
-  const created = new Pool({ connectionString: process.env.DATABASE_URL, max: 5, idleTimeoutMillis: 5000 });
+  // The strictest mode, which `pg` already uses for all of these. Naming it avoids a warning in every server's log.
+  const connectionString = process.env.DATABASE_URL?.replace(/([?&]sslmode=)(?:prefer|require|verify-ca)(?=&|$)/, '$1verify-full');
+  const created = new Pool({ connectionString, max: 5, idleTimeoutMillis: 5000 });
   created.on('error', (error) => console.warn('A database connection was lost', error));
   // Closes idle connections before Vercel pauses the server.
   if (process.env.VERCEL) attachDatabasePool(created);
