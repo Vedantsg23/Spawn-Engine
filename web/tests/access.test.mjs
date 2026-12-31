@@ -42,6 +42,27 @@ async function startApp(settings) {
   throw new Error(`The app did not start:\n${log}`);
 }
 
+/** Refuses what the real Gemini API refuses: another version, or a field that Google's reference does not list for all models. */
+function findGeminiProblem(url, body) {
+  if (!url.startsWith('/v1beta/interactions')) return `Wrong address: ${url}`;
+  const fields = {
+    request: ['model', 'system_instruction', 'tools', 'input', 'store', 'stream', 'generation_config'],
+    generation_config: ['max_output_tokens', 'thinking_level'],
+    function: ['type', 'name', 'description', 'parameters'],
+    user_input: ['type', 'content'],
+    model_output: ['type', 'content'],
+    thought: ['type', 'signature', 'summary'],
+    function_call: ['type', 'id', 'name', 'arguments'],
+    function_result: ['type', 'call_id', 'name', 'result', 'is_error'],
+  };
+  const parts = [['request', body], ['generation_config', body.generation_config], ...[...body.tools, ...body.input].map((part) => [part.type, part])];
+  for (const [kind, part] of parts) {
+    const unknown = Object.keys(part).find((key) => !fields[kind]?.includes(key));
+    if (unknown) return `Unknown field '${unknown}' at '${kind}'`;
+  }
+  if (!body.input.every((step) => step.type !== 'function_result' || Array.isArray(step.result))) return 'A result must be a list of parts';
+}
+
 /** Answers like the Anthropic, OpenAI and Gemini APIs. The prompt decides what happens. */
 let modelCalls = 0;
 let lastMaxTokens = 0;
@@ -61,6 +82,11 @@ const fakeModels = createServer(async (request, response) => {
   if (request.url.includes('/interactions')) {
     modelCalls += 1;
     geminiRequests.push(body);
+    const problem = findGeminiProblem(request.url, body);
+    if (problem) {
+      response.writeHead(400, { 'Content-Type': 'application/json' });
+      return response.end(JSON.stringify({ error: { code: 400, message: problem, status: 'INVALID_ARGUMENT' } }));
+    }
     if (text.includes('BUSY')) {
       response.writeHead(400, { 'Content-Type': 'application/json' });
       return response.end(JSON.stringify({ error: { code: 400, message: 'API key not valid.', status: 'INVALID_ARGUMENT' } }));

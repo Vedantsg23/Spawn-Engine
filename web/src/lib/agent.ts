@@ -432,7 +432,8 @@ const GEMINI_MAX_OUTPUT = 65_536;
 async function runGemini(run: AgentRun, model: string): Promise<AgentResult> {
   const { sandboxId, meter, clock, emit } = run;
   const signal = AbortSignal.any([run.signal, clock.timeUp]);
-  const client = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+  // Set here because the library's own default changes between releases. Google documents Helium on v1beta.
+  const client = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY, apiVersion: 'v1beta' });
   const saved = (await loadSaved(run, 'gemini'))?.steps;
   // The whole conversation is sent each time, so a game can be picked up again after Google has forgotten it.
   const steps: Interactions.Step[] = [...(saved ?? [])];
@@ -464,7 +465,6 @@ async function runGemini(run: AgentRun, model: string): Promise<AgentResult> {
             max_output_tokens: maxTokens,
             // Older models do not all accept a level.
             ...(/^gemini-(helium|4-)/.test(model) && { thinking_level: 'medium' as const }),
-            stream_function_call_arguments: true,
           },
         },
         { signal },
@@ -509,7 +509,7 @@ async function runGemini(run: AgentRun, model: string): Promise<AgentResult> {
       if (step.type !== 'function_call') continue;
       if (run.signal.aborted) return 'finished';
       const { ok, output } = await executeTool(sandboxId, step.id, step.name, step.arguments, emit, clock.secondsLeft());
-      results.push({ type: 'function_result', call_id: step.id, name: step.name, result: output, is_error: !ok });
+      results.push({ type: 'function_result', call_id: step.id, name: step.name, result: [{ type: 'text', text: output }], is_error: !ok });
     }
     steps.push(...answer.steps, ...results);
     await save();
