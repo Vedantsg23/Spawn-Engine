@@ -17,12 +17,19 @@ export async function POST(request: Request): Promise<NextResponse> {
     const player = await requirePlayer(request);
     const body = await readJson(request);
     if (typeof body?.sandboxId !== 'string') return badRequest('sandboxId is required.');
-    await deleteGame(player, body.sandboxId).catch((error: unknown) => {
-      if (!(error instanceof SandboxNotFoundError)) throw error;
-    });
-    if (body.dispose === true) return NextResponse.json({ sandbox: null });
+    const previous = body.sandboxId;
+    const remove = (): Promise<void> =>
+      deleteGame(player, previous).catch((error: unknown) => {
+        if (!(error instanceof SandboxNotFoundError)) throw error;
+      });
+    if (body.dispose === true) {
+      await remove();
+      return NextResponse.json({ sandbox: null });
+    }
 
+    // The new one comes first, so that nothing is lost when a daily limit refuses it.
     const created = await createGame(player);
+    await remove();
     await scaffoldSandbox(created.id);
     const sandbox: SandboxSession = { ...created, ...getAgentConfig(), previewUrl: await startPreviewServer(created.id) };
     return NextResponse.json({ sandbox });

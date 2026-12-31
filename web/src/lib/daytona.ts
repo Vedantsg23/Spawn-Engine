@@ -225,7 +225,7 @@ export async function startPreviewServer(id: string): Promise<string> {
     if (bundle.ok) appendMockLog(sandbox, '[mock] compiled, preview ready');
     await saveMockSandbox(sandbox);
     if (!bundle.ok) throw new Error(`The game does not compile yet. Ask me to fix it:\n${tail(bundle.errors.join('\n'))}`);
-    return `/preview-mock?sandbox=${encodeURIComponent(id)}`;
+    return mockPreviewUrl(id);
   }
 
   const sandbox = await ensureStarted(await requireRemote(id));
@@ -248,6 +248,24 @@ export async function startPreviewServer(id: string): Promise<string> {
   const preview = await sandbox.getSignedPreviewUrl(PREVIEW_PORT, PREVIEW_LINK_SECONDS);
   return preview.url;
 }
+
+/** The preview of a finished game. Unlike startPreviewServer it does not mind a game with errors: the preview shows them. */
+export async function openPreview(id: string): Promise<string> {
+  if (!isMockId(id)) return startPreviewServer(id);
+  await requireMock(id);
+  return mockPreviewUrl(id);
+}
+
+/** Puts saved files into a new in-memory sandbox and returns its id. */
+export async function restoreSandbox(files: Map<string, string>): Promise<string> {
+  const sandbox = createMockSandbox();
+  sandbox.files = files;
+  appendMockLog(sandbox, '[mock] opened the saved game');
+  await saveMockSandbox(sandbox);
+  return sandbox.id;
+}
+
+const mockPreviewUrl = (id: string): string => `/preview-mock?sandbox=${encodeURIComponent(id)}`;
 
 /** Returns preview server output after `offset` bytes, and the offset to pass next time. */
 export async function readSandboxLogs(id: string, offset: number): Promise<{ text: string; offset: number }> {

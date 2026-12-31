@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useState } from 'react';
 import { signIn, signOut, useAccountStore } from '@/lib/account';
 
@@ -24,6 +25,11 @@ export function AccountMenu() {
       )}
       {user ? (
         <>
+          {user.invited && (
+            <Link href="/games" className="rounded-lg px-2.5 py-1.5 font-medium text-soft transition-colors hover:bg-white/[0.08] hover:text-white">
+              My Games
+            </Link>
+          )}
           {user.invited && (
             <span className="text-soft tabular-nums max-sm:hidden" title="Resets at midnight UTC">
               {user.usage.buildsLeft} of {user.usage.buildsPerDay} builds left today

@@ -36,10 +36,12 @@ async function postAuth(path: string, body: unknown): Promise<Response> {
   return response;
 }
 
-/** Goes to GitHub and back. The prompt waits in this tab, so nothing has to be typed twice. */
+/** Goes to GitHub and back to this page. A prompt waits in this tab, so nothing has to be typed twice. */
 export async function signIn(prompt = ''): Promise<void> {
   if (prompt) sessionStorage.setItem(PROMPT_KEY, prompt);
-  const response = await postAuth('sign-in/social', { provider: 'github', callbackURL: '/', errorCallbackURL: '/?signin=failed' });
+  // A new prompt starts on the landing page, not in the game that was open.
+  const callbackURL = prompt ? '/' : window.location.pathname + window.location.search;
+  const response = await postAuth('sign-in/social', { provider: 'github', callbackURL, errorCallbackURL: '/?signin=failed' });
   const { url } = (await response.json()) as { url: string };
   window.location.assign(url);
 }

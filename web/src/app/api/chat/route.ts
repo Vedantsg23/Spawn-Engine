@@ -4,6 +4,8 @@ import { listSandboxFiles, readSandboxLogs, scaffoldSandbox, startPreviewServer 
 import { requirePlayer, type Player } from '@/lib/auth';
 import { Clock } from '@/lib/clock';
 import { badRequest, describeError, errorResponse, readJson } from '@/lib/http';
+import { saveBuild } from '@/lib/saved-games';
+import { Transcript } from '@/lib/transcript';
 import type { AgentStreamEvent, BuildStepId, HistoryTurn } from '@/lib/types';
 import { continueBuild, requireGame, startBuild, type Build, type Meter, type Outcome, type Stage } from '@/lib/usage';
 
@@ -59,7 +61,24 @@ export async function POST(request: Request): Promise<Response> {
           abort.abort();
         }
       };
-      const emit = (event: AgentStreamEvent): void => send(`data: ${JSON.stringify(event)}\n\n`);
+      const transcript = new Transcript();
+      let isLive = false;
+      const emit = (event: AgentStreamEvent): void => {
+        transcript.observe(event);
+        if (event.type === 'preview') isLive = true;
+        send(`data: ${JSON.stringify(event)}\n\n`);
+      };
+      /** Runs before the build ends for others, so that two builds never save at once. */
+      const save = async (): Promise<void> => {
+        if (!player.limited) return;
+        if (abort.signal.aborted) transcript.stop();
+        try {
+          await saveBuild(sandboxId, { prompt: isNextPart ? null : prompt, answer: transcript.message, isLive });
+        } catch (error) {
+          console.error('Could not save a game', error);
+          emit({ type: 'log', text: '[studio] this version could not be saved to My Games' });
+        }
+      };
       const heartbeat = setInterval(() => send(': keep-alive\n\n'), HEARTBEAT_MS);
       let outcome: Outcome = 'ended';
       let paused = false;
@@ -68,11 +87,14 @@ export async function POST(request: Request): Promise<Response> {
           sandboxId, prompt, history: parseHistory(body?.history), stage: build.stage, meter: build.meter, clock, emit, signal: abort.signal,
         });
         paused = next !== null && !abort.signal.aborted;
+        await save();
         if (next && paused) await build.pause(next);
         emit({ type: paused ? 'continue' : 'done' });
       } catch (error) {
         outcome = error instanceof ProviderError ? 'provider-failed' : 'failed';
         console.error(error);
+        transcript.observe({ type: 'error', message: describeError(error) });
+        await save();
         emit({ type: 'error', message: describeError(error) });
       } finally {
         clearInterval(heartbeat);

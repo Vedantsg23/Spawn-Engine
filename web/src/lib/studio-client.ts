@@ -1,4 +1,5 @@
-import { refreshAccount } from './account';
+import { refreshAccount, useAccountStore } from './account';
+import { ApiError, fetchGame } from './games-client';
 import { useStudioStore } from './store';
 import type { AgentStreamEvent, ChatRequest, HistoryTurn, SandboxFile, SandboxSession } from './types';
 
@@ -6,6 +7,14 @@ import type { AgentStreamEvent, ChatRequest, HistoryTurn, SandboxFile, SandboxSe
 
 let activeRun: AbortController | null = null;
 const store = useStudioStore.getState;
+
+const isSaved = (): boolean => useAccountStore.getState().account?.mode === 'login';
+
+/** Keeps the open game in the address, so that reloading the page opens it again. */
+function showInAddress(gameId: string | null): void {
+  if (window.location.pathname !== '/' || (gameId && !isSaved())) return;
+  window.history.replaceState(null, '', gameId ? `/?game=${encodeURIComponent(gameId)}` : '/');
+}
 
 async function readError(response: Response): Promise<string> {
   const body: unknown = await response.json().catch(() => null);
@@ -118,6 +127,7 @@ export async function sendPrompt(prompt: string): Promise<void> {
       sandbox = (await response.json()) as SandboxSession;
       if (run.signal.aborted) return;
       store().setSandbox(sandbox);
+      showInAddress(sandbox.id);
       store().appendLog(`[studio] sandbox ${sandbox.id} is ready`);
       store().advanceStep('provision', 'done');
     }
@@ -172,12 +182,45 @@ export async function stopRun(): Promise<void> {
   if (sandbox?.previewUrl) reloadPreview();
 }
 
-/** Returns to the landing page and deletes the sandbox behind it. */
+/** Carries on with a saved game. */
+export async function openGame(gameId: string): Promise<void> {
+  // Coming back from My Games to the game that is still open.
+  if (store().started && store().sandbox?.id === gameId) return;
+  abortRun();
+  const run = new AbortController();
+  activeRun = run;
+  store().startOpening();
+  try {
+    // Says if there is sign-in, which decides whether the address is kept.
+    const [game] = await Promise.all([fetchGame(gameId, run.signal), refreshAccount()]);
+    if (run.signal.aborted) return;
+    store().showOpened(game);
+    showInAddress(game.sandbox.id);
+  } catch (error) {
+    if (run.signal.aborted) return;
+    const needsSignIn = error instanceof ApiError && error.status === 401;
+    store().failOpening(needsSignIn ? 'Sign in to open this game.' : error instanceof Error ? error.message : String(error));
+    // Signing in comes back to this address, and then opens the game.
+    if (!needsSignIn) showInAddress(null);
+  } finally {
+    if (activeRun === run) activeRun = null;
+  }
+}
+
+/** Closes a game that was deleted on My Games. */
+export function forgetGame(gameId: string): void {
+  if (store().sandbox?.id !== gameId) return;
+  abortRun();
+  store().resetStudio();
+}
+
+/** Returns to the landing page. The game stays in My Games, or is deleted if this studio does not save games. */
 export function newGame(): void {
   const { sandbox, resetStudio } = store();
   abortRun();
+  showInAddress(null);
   resetStudio();
-  if (!sandbox) return;
+  if (!sandbox || isSaved()) return;
   postJson('/api/sandbox/reset', { sandboxId: sandbox.id, dispose: true }).catch((error: unknown) => {
     // It also deletes itself after a day, so this is not worth interrupting anyone for.
     console.warn('Could not delete the old sandbox', error);
@@ -191,6 +234,7 @@ export async function resetSandbox(): Promise<void> {
   abortRun();
   const run = new AbortController();
   activeRun = run;
+  const before = store();
   store().resetForNewSandbox();
   store().setStreaming(true);
   store().advanceStep('provision', 'active');
@@ -199,6 +243,7 @@ export async function resetSandbox(): Promise<void> {
     const { sandbox } = (await response.json()) as { sandbox: SandboxSession };
     if (run.signal.aborted) return;
     store().setSandbox(sandbox);
+    showInAddress(null);
     store().appendLog(`[studio] sandbox ${sandbox.id} is ready with the starter game`);
     const files = await fetch(`/api/sandbox/files?sandboxId=${encodeURIComponent(sandbox.id)}`, { signal: run.signal });
     if (files.ok) store().setFiles(((await files.json()) as { files: SandboxFile[] }).files);
@@ -206,7 +251,11 @@ export async function resetSandbox(): Promise<void> {
     store().reloadPreview();
   } catch (error) {
     if (run.signal.aborted) return;
-    store().advanceStep('provision', 'error');
+    // Nothing was replaced, so put the game back.
+    const { sandbox, messages, logs, files, selectedFilePath, shareId } = before;
+    const buildSteps = before.buildSteps.map((step) => (step.state === 'active' ? { ...step, state: 'pending' as const } : step));
+    useStudioStore.setState({ sandbox, messages, logs, files, selectedFilePath, shareId, buildSteps, status: sandbox?.previewUrl ? 'running' : 'idle' });
+    store().stopRunningTools('Stopped');
     store().failAssistantMessage(error instanceof Error ? error.message : String(error));
   } finally {
     if (activeRun === run) {

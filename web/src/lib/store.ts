@@ -5,6 +5,7 @@ import type {
   BuildStepState,
   ChatMessage,
   MessagePart,
+  OpenedGame,
   SandboxFile,
   SandboxSession,
   SandboxStatus,
@@ -58,13 +59,22 @@ interface StudioState {
   previewKey: number;
   /** Last crash reported by the running game. */
   gameError: string | null;
+  /** Set while the game has a public link. */
+  shareId: string | null;
+  /** Why a saved game could not be opened, for the landing page. */
+  openError: string | null;
 
   start: (prompt: string) => void;
   takePendingPrompt: () => string | null;
+  /** Shows the studio while a saved game loads. */
+  startOpening: () => void;
+  showOpened: (game: OpenedGame) => void;
+  failOpening: (message: string) => void;
   resetStudio: () => void;
   resetForNewSandbox: () => void;
 
   setSandbox: (sandbox: SandboxSession) => void;
+  setShareId: (shareId: string | null) => void;
   setPreviewUrl: (url: string) => void;
   setStatus: (status: SandboxStatus) => void;
   setStreaming: (isStreaming: boolean) => void;
@@ -99,6 +109,8 @@ const emptySession = {
   activeTab: 'preview' as StudioTab,
   isStreaming: false,
   gameError: null,
+  shareId: null,
+  openError: null,
 };
 
 let nextId = 0;
@@ -130,10 +142,24 @@ export const useStudioStore = create<StudioState>()((set, get) => ({
     if (prompt !== null) set({ pendingPrompt: null });
     return prompt;
   },
+  startOpening: () => set({ ...emptySession, started: true, pendingPrompt: null, buildSteps: freshSteps(), status: 'starting' }),
+  showOpened: ({ sandbox, files, messages, playable, shareId }) => {
+    set(({ previewKey, buildSteps }) => ({
+      sandbox,
+      shareId,
+      messages: messages.map((message) => ({ ...message, id: createId(message.role) })),
+      buildSteps: playable ? buildSteps.map((step) => ({ ...step, state: 'done' })) : buildSteps,
+      status: playable ? 'running' : 'idle',
+      previewKey: previewKey + 1,
+    }));
+    get().setFiles(files);
+  },
+  failOpening: (openError) => set({ ...emptySession, started: false, buildSteps: freshSteps(), openError }),
   resetStudio: () => set({ ...emptySession, started: false, pendingPrompt: null, buildSteps: freshSteps() }),
   resetForNewSandbox: () => set({ ...emptySession, buildSteps: freshSteps() }),
 
   setSandbox: (sandbox) => set({ sandbox }),
+  setShareId: (shareId) => set({ shareId }),
   setPreviewUrl: (url) =>
     set(({ sandbox, previewKey }) => ({
       sandbox: sandbox && { ...sandbox, previewUrl: url },
