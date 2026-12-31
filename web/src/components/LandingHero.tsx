@@ -62,10 +62,18 @@ function useTypedIdea(paused: boolean): string {
   return text;
 }
 
+function readTypedPrompt(): string {
+  if (typeof document === 'undefined') return '';
+  const box = document.getElementById('prompt');
+  return box instanceof HTMLTextAreaElement ? box.value : '';
+}
+
 export function LandingHero() {
   const start = useStudioStore((state) => state.start);
   const reducedMotion = useReducedMotion() ?? false;
   const [prompt, setPrompt] = useState('');
+  // Read before React takes over the page and empties the box, so text typed on a slow connection is kept.
+  const [typedEarly] = useState(readTypedPrompt);
   const [current, setCurrent] = useState(0);
   const [held, setHeld] = useState(false);
   const [leaving, setLeaving] = useState(false);
@@ -80,12 +88,12 @@ export function LandingHero() {
 
   // Coming back from GitHub: put the prompt back, and say so if sign-in did not work.
   useEffect(() => {
-    const saved = takeSavedPrompt();
+    const saved = typedEarly || takeSavedPrompt();
     if (saved) setPrompt(saved);
     if (new URLSearchParams(window.location.search).get('signin') !== 'failed') return;
     setSignInError('GitHub sign-in did not finish. Try again.');
     window.history.replaceState(null, '', '/');
-  }, []);
+  }, [typedEarly]);
 
   useEffect(() => {
     if (held || reducedMotion || leaving) return;
