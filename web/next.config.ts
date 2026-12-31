@@ -3,6 +3,14 @@ import type { NextConfig } from 'next';
 
 const repoRoot = path.join(import.meta.dirname, '..');
 
+/** What the type check of a game reads at runtime. */
+const TYPE_FILES = [
+  './node_modules/typescript/lib/typescript.js',
+  './node_modules/typescript/lib/lib*.d.ts',
+  ...['three', 'webxr', 'stats.js'].map((name) => `./node_modules/@types/${name}/**/*`),
+  ...['@webgpu/types', '@tweenjs/tween.js', '@dimforge/rapier3d-compat', 'meshoptimizer', 'fflate'].map((name) => `./node_modules/${name}/**/*.{d.ts,json}`),
+];
+
 const config: NextConfig = {
   // Keeps `next dev` from writing an AGENTS.md into the repository.
   agentRules: false,
@@ -12,7 +20,7 @@ const config: NextConfig = {
   outputFileTracingRoot: repoRoot,
   turbopack: { root: repoRoot },
   outputFileTracingIncludes: {
-    '/api/**': ['../sandbox-template/**/*', './demo-games/**/*', './node_modules/three/**/*', './node_modules/@esbuild/**/*'],
+    '/api/**': ['../sandbox-template/**/*', './demo-games/**/*', './node_modules/three/**/*', './node_modules/@esbuild/**/*', ...TYPE_FILES],
   },
   outputFileTracingExcludes: {
     '/api/**': ['../sandbox-template/node_modules/**/*', '../sandbox-template/dist/**/*'],
@@ -31,7 +39,7 @@ const config: NextConfig = {
     ]),
   poweredByHeader: false,
   // Native binaries and Node-only code that should not be bundled.
-  serverExternalPackages: ['esbuild', '@daytonaio/sdk'],
+  serverExternalPackages: ['esbuild', 'typescript', '@daytonaio/sdk'],
 };
 
 export default config;

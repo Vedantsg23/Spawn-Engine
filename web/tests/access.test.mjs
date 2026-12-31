@@ -47,7 +47,7 @@ function findGeminiProblem(url, body) {
   if (!url.startsWith('/v1beta/interactions')) return `Wrong address: ${url}`;
   const fields = {
     request: ['model', 'system_instruction', 'tools', 'input', 'store', 'stream', 'generation_config'],
-    generation_config: ['max_output_tokens', 'thinking_level'],
+    generation_config: ['max_output_tokens', 'thinking_level', 'tool_choice'],
     function: ['type', 'name', 'description', 'parameters'],
     user_input: ['type', 'content'],
     model_output: ['type', 'content'],
@@ -63,6 +63,30 @@ function findGeminiProblem(url, body) {
   if (!body.input.every((step) => step.type !== 'function_result' || Array.isArray(step.result))) return 'A result must be a list of parts';
 }
 
+/** The smallest game that compiles. */
+const GAME = { path: 'src/game/main.ts', content: 'export {};' };
+const PLAN = 'I am going to build a racing game.';
+
+/** Plays a Gemini that announces its game and stops, then writes one with a type error. With NEVER it only ever announces. */
+function answerWithPlan(body, response) {
+  const last = JSON.stringify(body.input.at(-1));
+  let step = { type: 'model_output', content: [{ type: 'text', text: PLAN }] };
+  let status = 'completed';
+  if (!last.includes('NEVER') && body.generation_config.tool_choice === 'any' && !text(body).includes('NEVER')) {
+    const content = last.includes('error TS') ? 'export const laps: number = 3;' : "export const laps: number = 'three';";
+    step = { type: 'function_call', id: `call_${body.input.length}`, name: 'write_file', arguments: { path: GAME.path, content } };
+    status = 'requires_action';
+  }
+  // The very first answer breaks off, as when Google cannot read a tool call.
+  if (text(body).includes('BROKEN') && (brokenAnswers += 1) === 1) status = 'failed';
+  const usage = { total_input_tokens: 10, total_output_tokens: 10 };
+  const events = [{ event_type: 'step.start', index: 0, step }, { event_type: 'step.stop', index: 0 }, { event_type: 'interaction.completed', interaction: { id: 'v1_2', status, usage } }];
+  response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+  response.end(events.map((event) => `event: ${event.event_type}\ndata: ${JSON.stringify(event)}\n\n`).join(''));
+}
+let brokenAnswers = 0;
+const text = (body) => JSON.stringify(body.input);
+
 /** Answers like the Anthropic, OpenAI and Gemini APIs. The prompt decides what happens. */
 let modelCalls = 0;
 let lastMaxTokens = 0;
@@ -75,8 +99,11 @@ const fakeModels = createServer(async (request, response) => {
     modelCalls += 1;
     response.writeHead(200, { 'Content-Type': 'text/event-stream' });
     // On GPT-6.3 Astra: 100k fresh input is $0.80, 100k cached is $0.04 and 50k output is $2.
+    const isFirst = body.input.at(-1).type !== 'function_call_output';
+    const output = isFirst ? [{ type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'write_file', arguments: JSON.stringify(GAME) }] : [];
+    const free = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
     const usage = { input_tokens: 200_000, input_tokens_details: { cached_tokens: 100_000, cache_write_tokens: 0 }, output_tokens: 50_000, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 250_000 };
-    const event = { type: 'response.completed', sequence_number: 1, response: { id: 'resp_1', model: body.model, status: 'completed', output: [], usage } };
+    const event = { type: 'response.completed', sequence_number: 1, response: { id: 'resp_1', model: body.model, status: 'completed', output, usage: isFirst ? free : usage } };
     return response.end(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
   }
   if (request.url.includes('/interactions')) {
@@ -91,11 +118,12 @@ const fakeModels = createServer(async (request, response) => {
       response.writeHead(400, { 'Content-Type': 'application/json' });
       return response.end(JSON.stringify({ error: { code: 400, message: 'API key not valid.', status: 'INVALID_ARGUMENT' } }));
     }
+    if (text.includes('PLAN')) return answerWithPlan(body, response);
     const isFirst = body.input.at(-1).type === 'user_input';
     const steps = isFirst
       ? [
           [{ type: 'thought' }, { type: 'thought_signature', signature: 'signed-thought' }],
-          [{ type: 'function_call', id: 'call_1', name: 'write_file', arguments: {} }, ...['{"path":"src/game/no', 'te.ts","content":"export {};"}'].map((part) => ({ type: 'arguments_delta', arguments: part }))],
+          [{ type: 'function_call', id: 'call_1', name: 'write_file', arguments: {} }, ...['{"path":"src/game/ma', 'in.ts","content":"export {};"}'].map((part) => ({ type: 'arguments_delta', arguments: part }))],
         ]
       : [[{ type: 'model_output' }, { type: 'text', text: 'All ' }, { type: 'text', text: 'done' }]];
     response.writeHead(200, { 'Content-Type': 'text/event-stream' });
@@ -119,7 +147,7 @@ const fakeModels = createServer(async (request, response) => {
   }
   response.writeHead(200, { 'Content-Type': 'text/event-stream' });
   // LONG keeps asking for tools, one second at a time, until it has seen four results.
-  const usesTool = text.includes('LONG') && text.split('"tool_result"').length <= 4;
+  const usesTool = text.includes('LONG') ? text.split('"tool_result"').length <= 4 : !prompt.includes('tool_result');
   if (text.includes('LONG')) await new Promise((resolve) => setTimeout(resolve, 1000));
   const send = (event) => response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
   send({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1000, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } });
@@ -128,8 +156,8 @@ const fakeModels = createServer(async (request, response) => {
   if (prompt.includes('HANG')) return;
   send({ type: 'content_block_stop', index: 0 });
   if (usesTool) {
-    send({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: `tool_${modelCalls}`, name: 'read_file', input: {} } });
-    send({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"path":"src/game/main.ts"}' } });
+    send({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: `tool_${modelCalls}`, name: 'write_file', input: {} } });
+    send({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: JSON.stringify(GAME) } });
     send({ type: 'content_block_stop', index: 1 });
   }
   send({ type: 'message_delta', delta: { stop_reason: usesTool ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { output_tokens: prompt.includes('PRICEY') ? 100_000 : 100 } });
@@ -349,7 +377,7 @@ test('Gemini builds a game, remembers it and counts against the same budget', as
   assert.equal(second.store, false);
   const [, thought, call, result] = second.input;
   assert.deepEqual(thought, { type: 'thought', signature: 'signed-thought' }, 'thoughts go back unchanged');
-  assert.deepEqual(call.arguments, { path: 'src/game/note.ts', content: 'export {};' });
+  assert.deepEqual(call.arguments, GAME);
   assert.equal(result.call_id, 'call_1');
   // One cent is left, which is too little to ask for another answer.
   assert.match((await lee.build(game.id)).text, /AI budget is used up/);
@@ -357,6 +385,32 @@ test('Gemini builds a game, remembers it and counts against the same budget', as
   const max = await signIn(base, 'max');
   const { body: other } = await max.newGame();
   assert.match((await max.build(other.id, 'BUSY')).text, /Check GEMINI_API_KEY/);
+});
+
+test('a build is only live once the game is written and has no errors', async () => {
+  const settings = { GEMINI_API_KEY: 'test', GOOGLE_GEMINI_BASE_URL: ai.ANTHROPIC_BASE_URL, ...LOGIN, ALLOWED_GITHUB_USERS: '*' };
+  const base = await startApp(settings);
+  const nia = await signIn(base, 'nia');
+  const { body: game } = await nia.newGame();
+  const from = geminiRequests.length;
+  const { text: log } = await nia.build(game.id, 'PLAN BROKEN create a car with track');
+  assert.match(log, /"id":"live","state":"done"/);
+  assert.match(log, /"type":"done"/);
+  const sent = geminiRequests.slice(from).map((body) => body.input.at(-1).content?.[0].text ?? 'tool result');
+  assert.match(sent[2], /You stopped before you wrote the game.*create a car with track/s);
+  assert.match(sent[4], /main\.ts\(1,14\): error TS2322/, 'type errors go back to the model');
+  const { files } = await (await nia.call(`/api/sandbox/files?sandboxId=${game.id}`)).json();
+  assert.equal(files.find((file) => file.path === GAME.path).content, 'export const laps: number = 3;');
+
+  // A follow-up that changes nothing is asked once more, and that answer stays hidden.
+  const again = await (await nia.post('/api/chat', { sandboxId: game.id, prompt: 'PLAN go faster', history: [{ role: 'user', text: 'a car' }] })).text();
+  assert.match(again, /"type":"done"/);
+  assert.equal(again.split(PLAN).length - 1, 1);
+
+  const { body: other } = await nia.newGame();
+  const never = (await nia.build(other.id, 'PLAN NEVER')).text;
+  assert.match(never, /stopped before it wrote your game/);
+  assert.doesNotMatch(never, /"id":"live"/);
 });
 
 test('a long build carries on in parts and counts once', async () => {

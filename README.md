@@ -77,7 +77,7 @@ Open <http://localhost:3000> and pick a starter game.
 
 Mock Mode keeps games in the server's memory, so they are gone after a restart. Without an AI key, the demo agent picks the closest of five prebuilt games and can change jump, speed, gravity, fire rate and sky color.
 
-You can add only an AI key and stay in Mock Mode. The agent then writes real games, but its type check becomes a syntax and import check, because Mock Mode has no shell.
+You can add only an AI key and stay in Mock Mode. The agent then writes real games and type checks them, but it cannot run other commands, because Mock Mode has no shell.
 
 ### Real Daytona Mode
 

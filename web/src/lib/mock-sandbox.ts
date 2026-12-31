@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { getCache } from '@vercel/functions';
 import { build, type Plugin } from 'esbuild';
+import { findTypeErrors } from './typecheck';
 import type { SandboxFile } from './types';
 
 export interface MockSandbox {
@@ -172,9 +173,8 @@ export async function runMockCommand(sandbox: MockSandbox, command: string): Pro
   const trimmed = command.trim();
   if (/^(npx\s+tsc\b.*|npm run (typecheck|build)|npx vite build)$/.test(trimmed)) {
     const bundle = await bundleMockSandbox(sandbox);
-    return bundle.ok
-      ? { exitCode: 0, output: 'Compiled with no syntax or import errors. Mock Mode does not check types.' }
-      : { exitCode: 1, output: bundle.errors.join('\n') };
+    const errors = bundle.ok ? findTypeErrors(sandbox.files) : bundle.errors;
+    return errors.length === 0 ? { exitCode: 0, output: 'No errors.' } : { exitCode: 1, output: errors.join('\n') };
   }
   const list = /^(?:ls|find)(?:\s+(?:-\S+\s+)*)?([\w./-]*)/.exec(trimmed);
   if (list && !/[|;&]/.test(trimmed)) {

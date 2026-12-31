@@ -30,6 +30,13 @@ export async function readTemplateFiles(): Promise<SandboxFile[]> {
   return files.sort((a, b) => a.path.localeCompare(b.path));
 }
 
+let starterGame: Promise<string> | undefined;
+
+/** The example that a new sandbox holds until the agent writes the real game. */
+export function readStarterGame(): Promise<string> {
+  return (starterGame ??= readFile(path.join(templateRoot, 'src/game/main.ts'), 'utf8'));
+}
+
 /** Source of one of the prebuilt games used by the demo agent. */
 export function readDemoGame(name: 'neon-runner' | 'space-shooter' | 'gravity-maze' | 'voxel-arena'): Promise<string> {
   return readFile(path.join(demoRoot, `${name}.ts`), 'utf8');
